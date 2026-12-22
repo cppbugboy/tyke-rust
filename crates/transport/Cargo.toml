@@ -1,0 +1,24 @@
+[package]
+name = "tyke-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tyke 传输层：只搬字节（Linux epoll / Windows IOCP + 命名管道）"
+
+[dependencies]
+tyke-common.workspace = true
+tyke-protocol.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

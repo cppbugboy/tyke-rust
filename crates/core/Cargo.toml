@@ -1,0 +1,22 @@
+[package]
+name = "tyke-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tyke 业务层（最小版）：Request/Response、路由、Client/Server"
+
+[dependencies]
+tyke-common.workspace = true
+tyke-protocol.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+tyke-transport.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

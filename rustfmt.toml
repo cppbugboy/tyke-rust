@@ -1,0 +1,3 @@
+# 换行统一为 LF：源码由多个平台共同维护，CRLF 会让 rustfmt --check 在
+# 不同检出间反复报差异。
+newline_style = "Unix"

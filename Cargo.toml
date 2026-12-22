@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/protocol", "crates/transport", "crates/core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/cppbugboy/tyke-rust"
+
+[workspace.dependencies]
+tyke-common = { path = "crates/common" }
+tyke-protocol = { path = "crates/protocol" }
+tyke-transport = { path = "crates/transport" }
+
+# 版本与 vendor 目录里的精确版本一致（见 Cargo.lock）。
+# 刻意不开 serde 的 derive：元数据是"动态 map + 未知键透传"。
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+libc = "=0.2.191"
+
+# Windows 后端直接用 Win32（Winsock / IOCP / 命名管道）。std 的
+# `std::os::windows::net` 仍是 unstable（`windows_unix_domain_sockets`），
+# 因此只能用原始 FFI；`windows-sys` 是纯声明绑定、零运行时代码。
+windows-sys = { version = "=0.101.0", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+# 门禁：`cargo clippy --workspace --all-targets` 必须零告警。这里只放宽与项目
+# 约束冲突的几类（Win32 FFI 的字面量转换、FFI 结构体逐字段赋值、事件循环的长
+# 参数列表），其余保持默认。
+#
+# `undocumented_unsafe_blocks` 升为 deny：每处 `unsafe`（块或 impl）紧邻上一行
+# 必须有 `// SAFETY:` 注释说明成立前提，clippy 的检查即规范本身。
+[workspace.lints.clippy]
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+doc_markdown = "allow"
+undocumented_unsafe_blocks = "deny"

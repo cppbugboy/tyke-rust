@@ -1,0 +1,20 @@
+[package]
+name = "tyke-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tyke 协议层：28B 头、元数据 JSON、帧/分片/批量编解码（字节 ↔ 逻辑消息）"
+
+[dependencies]
+tyke-common.workspace = true
+serde_json.workspace = true
+
+[lib]
+# 见 docs/ARCHITECTURE.md §5：本机 windows 目录项问题会让 rustdoc 读不了依赖
+# 元数据；文档里也没有可运行示例，故关闭 doctest。
+doctest = false
+
+[lints]
+workspace = true

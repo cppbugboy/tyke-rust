@@ -1,0 +1,18 @@
+[package]
+name = "tyke-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tyke 的跨层词汇：连接标识、消费结论、协议上限、错误码（与 C++/Go 同构）"
+
+[dependencies]
+
+[lib]
+# 见 docs/ARCHITECTURE.md §5：本机 windows 目录项问题会让 rustdoc 读不了依赖
+# 元数据；文档里也没有可运行示例，故关闭 doctest。
+doctest = false
+
+[lints]
+workspace = true

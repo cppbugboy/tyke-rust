@@ -1,0 +1,35 @@
+[package]
+name = "tyke-rust-deps-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# 这个清单的唯一作用：**把 tyke-rust 将来会用到的依赖及其 feature 精确定下来**，
+# 以便在能上网的机器上 `cargo vendor` 出离线依赖树。
+#
+# 版本用 "=" 精确钉死；`Cargo.lock` 会锁定传递依赖。
+# 目标：vendor 目录里恰好 9 个包
+#   serde, serde_core, serde_json, itoa, memchr, zmij   ← JSON 元数据（协议契约）
+#   libc                                                 ← Linux epoll/eventfd/socket/SO_PEERCRED
+#   windows-sys, windows-link                            ← Windows IOCP/AF_UNIX/命名管道
+#
+# 刻意不引 serde 的 derive feature（元数据是动态 map + 未知键透传，Value 足够），
+# 从而省掉 serde_derive / proc-macro2 / quote / syn / unicode-ident 5 个包。
+
+[dependencies]
+serde = { version = "=1.0.230", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", features = [
+    "Win32_Foundation",          # HANDLE / BOOL / CloseHandle / INVALID_HANDLE_VALUE
+    "Win32_System_IO",           # OVERLAPPED / IOCP / GetOverlappedResult / CancelIoEx
+    "Win32_System_Pipes",        # CreateNamedPipeW / ConnectNamedPipe / PIPE_* 常量
+    "Win32_Storage_FileSystem",  # ReadFile / WriteFile / FILE_FLAG_OVERLAPPED
+    "Win32_Networking_WinSock",  # WSASocketW / WSARecv / WSASend / AcceptEx / sockaddr_un
+    "Win32_Security",            # SECURITY_ATTRIBUTES（管道创建参数）
+    "Win32_System_Threading",    # CreateEventW / WaitForSingleObject（超时兜底路径）
+] }
