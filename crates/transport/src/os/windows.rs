@@ -97,7 +97,8 @@ use windows_sys::core::{GUID, PCWSTR};
 
 use crate::READ_CHUNK_SIZE;
 use crate::TransportError;
-use crate::dispatch::{HandlerDispatch, PerConnQueue};
+use crate::budget::{ServerBudget, ServerBudgetSnapshot, process_budget};
+use crate::dispatch::{HandlerDispatch, PerConnQueue, close_queue, release_budget};
 
 use super::validate_server_name;
 pub use crate::dispatch::{MessageHandler, OverloadHandler};
@@ -129,6 +130,10 @@ pub struct ServerOptions {
     pub max_pending_write_bytes_per_client: usize,
     pub max_pending_msgs_per_client: usize,
     pub max_pending_bytes_per_client: usize,
+    /// 服务端级待派发字节上限（所有连接合计；`0` = 不限，保持每连接限额）。
+    pub max_pending_bytes: usize,
+    /// 服务端级待写字节上限（所有连接合计；`0` = 不限，保持每连接限额）。
+    pub max_pending_write_bytes: usize,
     pub read_chunk_size: usize,
     /// IOCP 完成处理线程数量（`0` 表示按默认值 `1` 处理）。
     ///
@@ -152,6 +157,8 @@ impl Default for ServerOptions {
             max_pending_write_bytes_per_client: DEFAULT_MAX_PENDING_WRITE_BYTES,
             max_pending_msgs_per_client: 4096,
             max_pending_bytes_per_client: 64 * 1024 * 1024,
+            max_pending_bytes: 0,
+            max_pending_write_bytes: 0,
             read_chunk_size: READ_CHUNK_SIZE,
             io_workers: 1,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
@@ -469,6 +476,8 @@ struct WriteState {
     writing: bool,
     /// 待写队列变非空的时刻（写超时用）。
     since: Option<Instant>,
+    /// 已向服务端/进程写预算占用的字节数（发出或关闭时归还）。
+    reserved: usize,
 }
 
 impl WriteState {
@@ -479,6 +488,7 @@ impl WriteState {
             unsent: 0,
             writing: false,
             since: None,
+            reserved: 0,
         }
     }
 
@@ -528,6 +538,8 @@ struct ConnCtx {
     /// `Some` 为进入该阶段的时刻，用于超过 [`LINGER_CLOSE_TIMEOUT`] 后兜底关闭。
     linger_since: Mutex<Option<Instant>>,
     last_read: Mutex<Instant>,
+    /// 是否豁免跨连接预算（运行期可切换）。
+    exempt: AtomicBool,
 }
 
 // SAFETY: `Overlapped` 内存由内核异步写入，但只有"持有该 OVERLAPPED 的那次操作"
@@ -555,6 +567,7 @@ impl ConnCtx {
             closing: AtomicBool::new(false),
             linger_since: Mutex::new(None),
             last_read: Mutex::new(Instant::now()),
+            exempt: AtomicBool::new(false),
         }
     }
 
@@ -618,11 +631,13 @@ enum Listener {
 
 /// 管理接口：`ServerHandle` 用它抹掉帧消费者的泛型参数。
 trait ServerControl: Send + Sync {
-    fn send_to_client(&self, id: ClientId, payload: Vec<u8>) -> bool;
+    fn send_to_client_checked(&self, id: ClientId, payload: Vec<u8>) -> Result<(), TransportError>;
     fn connected_count(&self) -> usize;
     fn is_listening(&self) -> bool;
     fn io_worker_count(&self) -> usize;
     fn peer_credentials(&self, id: ClientId) -> Option<PeerCredentials>;
+    fn budget_snapshot(&self) -> ServerBudgetSnapshot;
+    fn set_exempt(&self, id: ClientId, exempt: bool) -> bool;
     fn stop(&self);
 }
 
@@ -658,7 +673,27 @@ impl ServerHandle {
     /// 返回 `false` 表示服务端已停止、连接已关闭 / 正在过载收尾，或该连接是
     /// 空闲监听实例、待写队列超限（超限时该连接会被关闭）。
     pub fn send_to_client(&self, id: ClientId, payload: Vec<u8>) -> bool {
-        self.inner.send_to_client(id, payload)
+        self.inner.send_to_client_checked(id, payload).is_ok()
+    }
+
+    /// 同 [`Self::send_to_client`]，但保留机器可读的错误分类。
+    pub fn send_to_client_checked(
+        &self,
+        id: ClientId,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.inner.send_to_client_checked(id, payload)
+    }
+
+    /// 服务端级容量预算快照（待派发 + 待写的高水位与拒绝计数）。
+    pub fn budget_snapshot(&self) -> ServerBudgetSnapshot {
+        self.inner.budget_snapshot()
+    }
+
+    /// 把连接标记为跨连接预算的例外（逃生路径：跳过服务端/进程预算，仍受每连接
+    /// 限额约束）。返回 `false` 表示连接不存在。
+    pub fn set_connection_exempt(&self, id: ClientId, exempt: bool) -> bool {
+        self.inner.set_exempt(id, exempt)
     }
 
     /// 停止服务端并等待所有完成处理线程退出。
@@ -691,6 +726,8 @@ struct Server<C> {
     sock_path: Mutex<Option<String>>,
     pipe_name: Vec<u16>,
     options: ServerOptions,
+    /// 服务端级待派发 / 待写预算（本实例内所有连接共享）。
+    budget: ServerBudget,
     consumer: Arc<C>,
     /// 业务回调与过载钩子。用 `Option` 包一层，是为了在 `stop_impl` join 完
     /// worker 之后释放它们：回调闭包常捕获 `Arc<ServerHandle>`（业务层通过它回包），
@@ -782,6 +819,7 @@ where
             Vec::new()
         },
         options,
+        budget: ServerBudget::new(options.max_pending_bytes, options.max_pending_write_bytes),
         consumer: Arc::new(consumer),
         handler: Mutex::new(Some(Arc::new(handler))),
         overload: Mutex::new(overload.map(Arc::new)),
@@ -871,8 +909,8 @@ fn wait_ms(timeout: Option<Duration>) -> u32 {
 }
 
 impl<C: FrameConsumer + 'static> ServerControl for Server<C> {
-    fn send_to_client(&self, id: ClientId, payload: Vec<u8>) -> bool {
-        Server::send_to_client(self, id, payload)
+    fn send_to_client_checked(&self, id: ClientId, payload: Vec<u8>) -> Result<(), TransportError> {
+        Server::send_to_client_checked(self, id, payload)
     }
 
     fn connected_count(&self) -> usize {
@@ -889,6 +927,23 @@ impl<C: FrameConsumer + 'static> ServerControl for Server<C> {
 
     fn peer_credentials(&self, id: ClientId) -> Option<PeerCredentials> {
         self.shared.creds.lock().ok()?.get(&id).copied()
+    }
+
+    fn budget_snapshot(&self) -> ServerBudgetSnapshot {
+        ServerBudgetSnapshot {
+            dispatch: self.budget.dispatch_snapshot(),
+            write: self.budget.write_snapshot(),
+        }
+    }
+
+    fn set_exempt(&self, id: ClientId, exempt: bool) -> bool {
+        match self.conns.lock().ok().and_then(|m| m.get(&id).cloned()) {
+            Some(ctx) => {
+                ctx.exempt.store(exempt, Ordering::Release);
+                true
+            }
+            None => false,
+        }
     }
 
     fn stop(&self) {
@@ -1341,50 +1396,93 @@ impl<C: FrameConsumer + 'static> Server<C> {
         sent_ok
     }
 
-    fn send_to_client(&self, id: ClientId, payload: Vec<u8>) -> bool {
+    fn send_to_client_checked(&self, id: ClientId, payload: Vec<u8>) -> Result<(), TransportError> {
+        use tyke_common::TransportError as Code;
         if self.shared.stopped.load(Ordering::Acquire) {
-            return false;
+            return Err(TransportError::ProtocolCode(
+                Code::AlreadyStopped,
+                "server stopped".into(),
+            ));
         }
         let Some(ctx) = self.conns.lock().ok().and_then(|m| m.get(&id).cloned()) else {
-            return false;
+            return Err(TransportError::ProtocolCode(
+                Code::NotFound,
+                format!("client not found: {}", id.0),
+            ));
         };
-        if !ctx.connected.load(Ordering::Acquire)
-            || ctx.closed.load(Ordering::Acquire)
-            || ctx.closing.load(Ordering::Acquire)
-        {
-            return false;
+        if !ctx.connected.load(Ordering::Acquire) {
+            return Err(TransportError::ProtocolCode(
+                Code::NotConnected,
+                format!("client not connected: {}", id.0),
+            ));
         }
-        let frames = match tyke_protocol::encode_frames(&payload) {
-            Ok(frames) => frames,
-            Err(_) => return false,
-        };
+        if ctx.closed.load(Ordering::Acquire) || ctx.closing.load(Ordering::Acquire) {
+            return Err(TransportError::ProtocolCode(
+                Code::PeerClosed,
+                format!("client already closed: {}", id.0),
+            ));
+        }
+        let frames = tyke_protocol::encode_frames(&payload)?;
         let total: usize = frames.iter().map(Vec::len).sum();
         let cap = self.options.max_pending_write_bytes_per_client;
         let mut ws = match ctx.write.lock() {
             Ok(ws) => ws,
-            Err(_) => return false,
+            Err(_) => {
+                return Err(TransportError::ProtocolCode(
+                    Code::WriteFailed,
+                    format!("write state poisoned: {}", id.0),
+                ));
+            }
         };
         if ctx.closed.load(Ordering::Acquire) {
-            return false;
+            return Err(TransportError::ProtocolCode(
+                Code::PeerClosed,
+                format!("client already closed: {}", id.0),
+            ));
         }
         if cap != 0 && ws.pending() + total > cap {
             // 慢消费者：超限即关连接，不无限缓冲（与 C++/Go 一致）。
             drop(ws);
             self.close_conn(&ctx, false);
-            return false;
+            return Err(TransportError::ProtocolCode(
+                Code::Overloaded,
+                format!("write queue full: {}", id.0),
+            ));
+        }
+        let exempt = ctx.exempt.load(Ordering::Acquire);
+        if !exempt {
+            // 跨连接预算（服务端级 + 进程级）：拒绝只回 Overloaded，不关连接
+            // （连接本身未必是慢消费者，是全局水位已满）。
+            if !self.budget.write.try_reserve(total) {
+                return Err(TransportError::ProtocolCode(
+                    Code::Overloaded,
+                    format!("server write budget exhausted: {}", id.0),
+                ));
+            }
+            if !process_budget().try_reserve(total) {
+                self.budget.write.release(total);
+                return Err(TransportError::ProtocolCode(
+                    Code::Overloaded,
+                    format!("process write budget exhausted: {}", id.0),
+                ));
+            }
+            ws.reserved += total;
         }
         for frame in &frames {
             ws.append(frame);
         }
         if ws.writing {
-            return true;
+            return Ok(());
         }
         if !self.start_write(&ctx, &mut ws) {
             drop(ws);
             self.close_conn(&ctx, false);
-            return false;
+            return Err(TransportError::ProtocolCode(
+                Code::WriteFailed,
+                format!("start write failed: {}", id.0),
+            ));
         }
-        true
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1411,6 +1509,7 @@ impl<C: FrameConsumer + 'static> Server<C> {
                 }
                 if ok == 0 {
                     self.sweep_timeouts();
+                    crate::dispatch::wake_deferred();
                 }
                 continue;
             }
@@ -1620,6 +1719,9 @@ impl<C: FrameConsumer + 'static> Server<C> {
             handler: &handler,
             max_msgs: self.options.max_pending_msgs_per_client,
             max_bytes: self.options.max_pending_bytes_per_client,
+            budget: &self.budget.dispatch,
+            exempt: ctx.exempt.load(Ordering::Acquire),
+            process: process_budget(),
             overflow: None,
         };
         let consumed = self
@@ -1688,6 +1790,7 @@ impl<C: FrameConsumer + 'static> Server<C> {
             ws.buf.clear();
             ws.since = None;
         }
+        self.release_write_budget(&mut ws, sent);
         let drained = ws.unsent == 0;
         let mut failed = false;
         if !drained {
@@ -1738,6 +1841,16 @@ impl<C: FrameConsumer + 'static> Server<C> {
     // 关闭与停止
     // -----------------------------------------------------------------------
 
+    /// 归还 `n` 字节写预算（不超过该连接已占用的写额度）。
+    fn release_write_budget(&self, ws: &mut WriteState, n: usize) {
+        let n = n.min(ws.reserved);
+        if n == 0 {
+            return;
+        }
+        ws.reserved -= n;
+        release_budget(&self.budget.write, process_budget(), n);
+    }
+
     fn close_conn(&self, ctx: &Arc<ConnCtx>, drop_queued: bool) {
         if ctx.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -1748,6 +1861,8 @@ impl<C: FrameConsumer + 'static> Server<C> {
         // 写缓冲在途时不清空：内核仍在从它读，释放要等完成包收割之后。
         if let Ok(mut ws) = ctx.write.lock() {
             ws.clear();
+            let reserved = std::mem::take(&mut ws.reserved);
+            release_budget(&self.budget.write, process_budget(), reserved);
         }
         let connected = ctx.connected.load(Ordering::Acquire);
         let was_lingering = ctx
@@ -1767,15 +1882,9 @@ impl<C: FrameConsumer + 'static> Server<C> {
             self.idle_instances.fetch_sub(1, Ordering::AcqRel);
         }
         if let Some(queue) = self.queues.lock().unwrap().remove(&ctx.id) {
-            if let Ok(mut q) = queue.lock() {
-                // `closed` 只拒收新消息；关闭前已完整收到的条目仍由排空任务交付
-                // （对齐 C++ `DropPartial()`），整体停止时才连队列一起丢弃。
-                q.closed = true;
-                if drop_queued {
-                    q.items.clear();
-                    q.bytes = 0;
-                }
-            }
+            // `closed` 只拒收新消息；关闭前已完整收到的条目仍由排空任务交付
+            // （对齐 C++ `DropPartial()`），整体停止时才连队列一起丢弃。
+            close_queue(&queue, drop_queued, &self.budget.dispatch, process_budget());
         }
         if let Ok(mut map) = self.shared.creds.lock() {
             map.remove(&ctx.id);
@@ -1899,11 +2008,7 @@ impl<C: FrameConsumer + 'static> Server<C> {
         self.shared.listening.store(false, Ordering::Release);
         self.shared.connected.store(0, Ordering::Release);
         for queue in self.queues.lock().unwrap().values() {
-            if let Ok(mut q) = queue.lock() {
-                q.closed = true;
-                q.items.clear();
-                q.bytes = 0;
-            }
+            close_queue(queue, true, &self.budget.dispatch, process_budget());
         }
         self.queues.lock().unwrap().clear();
         self.shared.creds.lock().unwrap().clear();

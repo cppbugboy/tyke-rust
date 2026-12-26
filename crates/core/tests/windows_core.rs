@@ -1,18 +1,22 @@
 //! core 层的 Windows 集成测试：Rust 客户端 ↔ Rust 服务端，走真实传输
 //! （本机支持 AF_UNIX 时用文件路径套接字，否则自动回退命名管道）。
 //!
-//! 语义与 Linux 的 `linux_core.rs` 相同，按 listener 模型组织：异步响应与事件
+//! 语义与 Linux 的 `linux_core.rs` 相同，按 listener 模型组织：异步响应
 //! 投递到调用方自己的监听服务。需要直接观察线上字节的用例用裸
 //! [`ClientStream`] + [`MessageStream`]。
 #![cfg(target_os = "windows")]
 
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tyke_common::{MessageType, StatusCode};
-use tyke_core::{Client, Filters, PubSub, Request, Response, Router, Server, Verdict};
-use tyke_protocol::{ClientFrameConsumer, Message, MessageOutcome};
+use tyke_core::{Client, Filters, Request, Response, Router, Server, Verdict};
+use tyke_protocol::{
+    ClientFrameConsumer, FRAME_TYPE_BATCH, Message, MessageOutcome, build_batch_payload,
+    build_frame,
+};
 use tyke_transport::os::windows::{ClientStream, ServerOptions};
 use tyke_transport::{MessageStream, TransportError};
 
@@ -345,7 +349,7 @@ fn server_replies_timeout_when_the_handler_overruns_meta_timeout() {
         Response::ok(&req.meta.msg_uuid, "late")
     });
     let options = ServerOptions::default();
-    let server = Server::with_features(&target, router, Filters::new(), PubSub::new(), options)
+    let server = Server::with_features(&target, router, Filters::new(), options)
         .expect("start");
     let listener = start_listener(&unique_name("slow_listener"));
 
@@ -378,97 +382,129 @@ fn server_replies_timeout_when_the_handler_overruns_meta_timeout() {
 }
 
 // ---------------------------------------------------------------------------
-// 过滤器链 + 发布订阅
+// 未知消息拒绝
 // ---------------------------------------------------------------------------
 
-#[test]
-fn pubsub_event_reaches_subscriber_listener_and_unsubscribe_stops_it() {
-    let target = unique_name("pubtarget");
-    let server = Server::start(&target, Router::new(), ServerOptions::default()).expect("start");
-    let listener_name = unique_name("publisten");
-    let listener = start_listener(&listener_name);
+fn raw_message(msg_type: u32, metadata: &str, content: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 28];
+    bytes[0..4].copy_from_slice(b"TYKE");
+    bytes[4..8].copy_from_slice(&msg_type.to_le_bytes());
+    bytes[8] = 1;
+    bytes[20..24].copy_from_slice(&(metadata.len() as u32).to_le_bytes());
+    bytes[24..28].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(metadata.as_bytes());
+    bytes.extend_from_slice(content);
+    bytes
+}
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    listener
-        .handlers()
-        .subscribe_event("/demo/orders", move |topic, event| {
-            let _ = tx.send((topic.to_owned(), event.content.clone()));
-        });
-
-    let mut control = connect(&target);
-    let mut sub = Request::new("/topic/subscribe");
-    sub.meta.topic = "/demo/orders".into();
-    sub.meta.async_uuid = listener_name.clone();
-    let ack = control
-        .subscribe(&sub, Duration::from_secs(5))
-        .expect("subscribe");
-    assert!(ack.is_success(), "订阅失败：{}", ack.meta.reason);
-    assert_eq!(server.pubsub().stats().1, 1);
-
-    let mut publisher = connect(&target);
-    let mut pub_req = Request::new("/topic/publish");
-    pub_req.meta.topic = "/demo/orders".into();
-    pub_req.meta.content_type = "text".into();
-    pub_req.content = b"order-1".to_vec();
-    publisher.publish(&pub_req).expect("publish");
-    publisher
-        .set_read_timeout(Duration::from_millis(300))
+fn read_response_without_unexpected(
+    stream: &mut RawStream,
+    timeout: Duration,
+    want_uuid: &str,
+) -> (Vec<Message>, Message) {
+    stream
+        .inner_stream()
+        .set_read_timeout(Some(Duration::from_millis(100)))
         .expect("read timeout");
-    assert!(publisher.read_messages().is_empty(), "发布不应收到回包");
+    let deadline = Instant::now() + timeout;
+    let mut unexpected = Vec::new();
+    while Instant::now() < deadline {
+        match stream.read_and_collect() {
+            Ok(messages) => {
+                for raw in messages {
+                    if let MessageOutcome::Ok { message, .. } = Message::decode(&raw) {
+                        if message.metadata.get_str("msg_uuid") == Some(want_uuid) {
+                            return (unexpected, message);
+                        }
+                        unexpected.push(message);
+                    }
+                }
+            }
+            Err(TransportError::PeerClosed) => break,
+            Err(TransportError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => panic!("读取响应失败：{e}"),
+        }
+    }
+    panic!("未在规定时间内收到目标响应");
+}
 
-    let (topic, content) = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("订阅方应收到事件");
-    assert_eq!(topic, "/demo/orders");
-    assert_eq!(content, b"order-1");
+#[test]
+fn unknown_types_are_discarded_and_follow_up_request_still_succeeds() {
+    let name = unique_name("unknown");
+    let server = start_server(&name);
+    let mut stream = raw_connect(&name);
 
-    let mut unsub = Request::new("/topic/unsubscribe");
-    unsub.meta.topic = "/demo/orders".into();
-    unsub.meta.async_uuid = listener_name.clone();
-    let ack = control
-        .unsubscribe(&unsub, Duration::from_secs(5))
-        .expect("unsubscribe");
-    assert!(ack.is_success());
-    assert_eq!(server.pubsub().stats().0, 0);
-
-    pub_req.content = b"order-2".to_vec();
-    publisher.publish(&pub_req).expect("publish 2");
+    for msg_type in [13u32, 99u32] {
+        let unknown = raw_message(
+            msg_type,
+            r#"{"route":"/unknown/check","msg_uuid":"unknown","x-id":"r9"}"#,
+            b"payload",
+        );
+        stream.write_message(&unknown).expect("write unknown frame");
+    }
+    let big = vec![b'x'; 70 * 1024];
+    let fragmented = raw_message(
+        99,
+        r#"{"route":"/unknown/check","msg_uuid":"unknown-big","x-id":"r9"}"#,
+        &big,
+    );
     assert!(
-        rx.recv_timeout(Duration::from_millis(400)).is_err(),
-        "退订后不应再收到事件"
+        stream.write_message(&fragmented).expect("write fragment") > 1,
+        "70 KiB 未知消息必须经过分片重组"
     );
 
-    listener.stop();
+    let req = Request::new("/api/demo/echo").with_content(b"still works".to_vec());
+    let raw_req = req
+        .to_message(MessageType::SyncRequest)
+        .encode()
+        .expect("encode request");
+    stream.write_message(&raw_req).expect("write request");
+    let (unexpected, resp) = read_response_without_unexpected(
+        &mut stream,
+        Duration::from_secs(5),
+        &req.meta.msg_uuid,
+    );
+    assert!(unexpected.is_empty(), "未知消息不得产生回包：{unexpected:?}");
+    assert_eq!(resp.content, b"still works");
     server.stop();
 }
 
 #[test]
-fn publish_to_missing_listener_drops_the_subscription() {
-    let target = unique_name("lazy");
-    let server = Server::start(&target, Router::new(), ServerOptions::default()).expect("start");
-    let mut control = connect(&target);
-
-    let mut sub = Request::new("/topic/subscribe");
-    sub.meta.topic = "/lazy/topic".into();
-    sub.meta.async_uuid = unique_name("nolisten");
-    control
-        .subscribe(&sub, Duration::from_secs(5))
-        .expect("subscribe");
-    assert_eq!(server.pubsub().stats().1, 1);
-
-    let mut publisher = connect(&target);
-    let mut pub_req = Request::new("/topic/publish");
-    pub_req.meta.topic = "/lazy/topic".into();
-    pub_req.content = b"x".to_vec();
-    publisher.publish(&pub_req).expect("publish");
-
-    for _ in 0..200 {
-        if server.pubsub().stats().1 == 0 {
-            break;
+fn unknown_message_in_mixed_batch_does_not_reply() {
+    let name = unique_name("unknown_batch");
+    let server = start_server(&name);
+    let mut conn = loop {
+        if let Ok(stream) = ClientStream::connect(&name) {
+            break stream;
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(server.pubsub().stats().1, 0, "投递失败必须懒退订");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let unknown = raw_message(
+        13,
+        r#"{"route":"/unknown/check","msg_uuid":"unknown-batch","x-id":"r9"}"#,
+        b"payload",
+    );
+    let req = Request::new("/api/demo/echo").with_content(b"after unknown".to_vec());
+    let raw_req = req
+        .to_message(MessageType::SyncRequest)
+        .encode()
+        .expect("encode request");
+    let payload = build_batch_payload(&[&unknown, &raw_req]).expect("batch payload");
+    let frame = build_frame(FRAME_TYPE_BATCH, &payload).expect("batch frame");
+    conn.write_all(&frame).expect("write batch");
+    conn.flush().expect("flush batch");
+
+    let mut stream = MessageStream::with_consumer(conn, ClientFrameConsumer::new());
+    let (unexpected, resp) = read_response_without_unexpected(
+        &mut stream,
+        Duration::from_secs(5),
+        &req.meta.msg_uuid,
+    );
+    assert!(unexpected.is_empty(), "批量中的未知消息不得产生回包：{unexpected:?}");
+    assert_eq!(resp.content, b"after unknown");
     server.stop();
 }
 
@@ -546,7 +582,7 @@ fn future_times_out_locally_and_stub_is_cleaned() {
         Response::ok(&req.meta.msg_uuid, "late")
     });
     let options = ServerOptions::default();
-    let server = Server::with_features(&target, router, Filters::new(), PubSub::new(), options)
+    let server = Server::with_features(&target, router, Filters::new(), options)
         .expect("start");
     let listener = start_listener(&unique_name("fut_timeout_listener"));
     let client = listener.async_client(&target);
@@ -590,7 +626,7 @@ fn read_queue_overflow_gets_overloaded_reply_then_connection_closes() {
         max_pending_msgs_per_client: 1,
         ..ServerOptions::default()
     };
-    let server = Server::with_features(&name, router, Filters::new(), PubSub::new(), options)
+    let server = Server::with_features(&name, router, Filters::new(), options)
         .expect("start");
 
     let mut stream = raw_connect(&name);
@@ -677,7 +713,6 @@ fn filter_rejection_skips_handler() {
         &name,
         router,
         filters,
-        PubSub::new(),
         ServerOptions::default(),
     )
     .expect("start");
@@ -688,5 +723,475 @@ fn filter_rejection_skips_handler() {
     assert_eq!(resp.meta.status, StatusCode::NoPermission as u32);
     assert_eq!(resp.meta.reason, "denied");
     assert_eq!(resp.meta.msg_uuid, req.meta.msg_uuid);
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 并发契约：隐式/显式关联 ID、写失败回滚、关闭竞态、生命周期与等待上限
+// ---------------------------------------------------------------------------
+
+#[test]
+fn implicit_msg_uuid_is_per_send_so_request_can_be_reused_concurrently() {
+    let target = unique_name("reuse_target");
+    let server = start_server(&target);
+    let listener = start_listener(&unique_name("reuse_listener"));
+    let client = listener.async_client(&target);
+
+    let req = Request::new("/api/demo/echo").with_content(b"reuse".to_vec());
+    let fut1 = client
+        .call_future(&req, Duration::from_secs(5))
+        .expect("first send");
+    // 首次发送沿用 Request::new 分配的 ID（保持既有观察方式不变）。
+    assert_eq!(fut1.msg_uuid(), req.meta.msg_uuid.as_str());
+
+    // 同一个 Request 再并发送一次：隐式 ID 必须换新，不能撞存根。
+    let fut2 = client
+        .call_future(&req, Duration::from_secs(5))
+        .expect("second send with same request");
+    assert_ne!(fut2.msg_uuid(), req.meta.msg_uuid.as_str());
+    assert_ne!(fut2.msg_uuid(), fut1.msg_uuid());
+
+    // 克隆共享发送计数：克隆体再发也要换新。
+    let cloned = req.clone();
+    let fut3 = client
+        .call_future(&cloned, Duration::from_secs(5))
+        .expect("send with clone");
+    assert_ne!(fut3.msg_uuid(), fut1.msg_uuid());
+    assert_ne!(fut3.msg_uuid(), fut2.msg_uuid());
+
+    // 清空 msg_uuid 也是隐式：每次发送都生成新的非空 ID。
+    let mut cleared = Request::new("/api/demo/echo").with_content(b"cleared".to_vec());
+    cleared.meta.msg_uuid.clear();
+    let fut4 = client
+        .call_future(&cleared, Duration::from_secs(5))
+        .expect("cleared send 1");
+    let fut5 = client
+        .call_future(&cleared, Duration::from_secs(5))
+        .expect("cleared send 2");
+    assert!(!fut4.msg_uuid().is_empty());
+    assert!(!fut5.msg_uuid().is_empty());
+    assert_ne!(fut4.msg_uuid(), fut5.msg_uuid());
+
+    for (fut, expected) in [
+        (fut1, &b"reuse"[..]),
+        (fut2, &b"reuse"[..]),
+        (fut3, &b"reuse"[..]),
+        (fut4, &b"cleared"[..]),
+        (fut5, &b"cleared"[..]),
+    ] {
+        let resp = fut.get(Duration::from_secs(5)).expect("response");
+        assert!(resp.is_success());
+        assert_eq!(resp.content, expected.to_vec());
+    }
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+    listener.stop();
+    server.stop();
+}
+
+#[test]
+fn explicit_duplicate_msg_uuid_is_rejected_before_send_and_preserves_waiter() {
+    let target = unique_name("dup_target");
+    let handled = Arc::new(AtomicUsize::new(0));
+    let handled_in_handler = handled.clone();
+    // 第一笔请求必须在"重复显式 ID"检查期间保持在飞：否则服务端回包会被投递
+    // 线程先一步取走存根，第二次注册就会合法地成功（上一笔已结束、ID 可复用），
+    // 测试结论取决于线程调度速度（ASan 插桩下主线程变慢时必然触发）。
+    // 这里显式让处理器等待放行，使"重复必须被拒绝"的前提确定成立。
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    let mut router = Router::new();
+    router.add("/count", move |req| {
+        handled_in_handler.fetch_add(1, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Response::ok(&req.meta.msg_uuid, req.content.clone())
+    });
+    let server = Server::start(&target, router, ServerOptions::default()).expect("start");
+    let listener = start_listener(&unique_name("dup_listener"));
+    let client = listener.async_client(&target);
+
+    let explicit = "explicit-dup-uuid-0001";
+    let req = Request::new("/count")
+        .with_content(b"first".to_vec())
+        .with_msg_uuid(explicit);
+    assert!(req.has_explicit_uuid());
+    let fut = client
+        .call_future(&req, Duration::from_secs(5))
+        .expect("first explicit send");
+    assert_eq!(fut.msg_uuid(), explicit);
+
+    // 重复显式 ID：发送前失败，类型化错误，原存根与定时任务不变。
+    match client.call_future(&req, Duration::from_secs(5)) {
+        Err(tyke_core::CoreError::Duplicate(id)) => assert_eq!(id, explicit),
+        other => panic!("期望 Duplicate，实际 {other:?}"),
+    }
+    let callback_called = Arc::new(AtomicUsize::new(0));
+    let callback_called_in_cb = callback_called.clone();
+    match client.call_callback(&req, Duration::from_secs(5), move |_| {
+        callback_called_in_cb.fetch_add(1, Ordering::Relaxed);
+    }) {
+        Err(tyke_core::CoreError::Duplicate(id)) => assert_eq!(id, explicit),
+        other => panic!("期望 callback 也返回 Duplicate，实际 {other:?}"),
+    }
+    assert_eq!(client.pending(), 1, "在飞计数必须仍等于被接受的存根数");
+    assert_eq!(listener.handlers().stubs().timer().pending(), 1);
+
+    // 放行服务端处理器：只有被接受的第一笔请求会得到处理并回包。
+    release.store(true, Ordering::Release);
+
+    // 原等待方仍能正常收到唯一一份响应。
+    let resp = fut.get(Duration::from_secs(5)).expect("original waiter");
+    assert_eq!(resp.meta.msg_uuid, explicit);
+    assert_eq!(resp.content, b"first".to_vec());
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    // 被拒绝的重复请求没有发到服务端，回调也没有执行。
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(handled.load(Ordering::Relaxed), 1, "重复请求不得被发送");
+    assert_eq!(
+        callback_called.load(Ordering::Relaxed),
+        0,
+        "被拒绝的回调不得执行"
+    );
+
+    // 上一笔结束后显式 ID 才可安全复用。
+    let req2 = Request::new("/count")
+        .with_content(b"second".to_vec())
+        .with_msg_uuid(explicit);
+    let fut2 = client
+        .call_future(&req2, Duration::from_secs(5))
+        .expect("reuse after completion");
+    let resp2 = fut2.get(Duration::from_secs(5)).expect("second waiter");
+    assert_eq!(resp2.content, b"second".to_vec());
+    assert_eq!(handled.load(Ordering::Relaxed), 2);
+    assert_eq!(client.pending(), 0);
+
+    listener.stop();
+    server.stop();
+}
+
+#[test]
+fn stale_response_after_early_cancel_is_dropped_and_does_not_pollute_pending() {
+    let target = unique_name("stale_target");
+    let mut router = Router::new();
+    router.add("/slow", |req| {
+        std::thread::sleep(Duration::from_millis(250));
+        Response::ok(&req.meta.msg_uuid, "late")
+    });
+    let server = Server::start(&target, router, ServerOptions::default()).expect("start");
+    let listener = start_listener(&unique_name("stale_listener"));
+    let client = listener.async_client(&target);
+
+    let req = Request::new("/slow")
+        .with_content(b"x".to_vec())
+        .with_msg_uuid("explicit-stale-uuid");
+    let fut = client
+        .call_future(&req, Duration::from_secs(5))
+        .expect("send");
+    // 等待方提前结束：存根与定时任务立即取消。
+    assert_eq!(
+        fut.get(Duration::from_millis(40)),
+        Err(tyke_core::CoreError::Timeout)
+    );
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    // 等服务端迟到响应到达：没有存根可匹配，被静默丢弃，不再产生任何交付。
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(client.pending(), 0, "迟到响应不得重新制造存根");
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    listener.stop();
+    server.stop();
+}
+
+#[test]
+fn write_failure_rolls_back_stub_and_timer() {
+    let listener = start_listener(&unique_name("writefail_listener"));
+    let client = listener.async_client(&unique_name("no_such_target"));
+
+    let req = Request::new("/api/demo/echo");
+    match client.call_future(&req, Duration::from_secs(30)) {
+        Err(tyke_core::CoreError::Connect(_)) => {}
+        other => panic!("期望 Connect，实际 {other:?}"),
+    }
+    assert_eq!(client.pending(), 0, "写失败必须回滚存根");
+    assert_eq!(
+        listener.handlers().stubs().timer().pending(),
+        0,
+        "写失败必须取消定时任务"
+    );
+
+    let called = Arc::new(AtomicUsize::new(0));
+    let called_in_cb = called.clone();
+    match client.call_callback(&req, Duration::from_secs(30), move |_| {
+        called_in_cb.fetch_add(1, Ordering::Relaxed);
+    }) {
+        Err(tyke_core::CoreError::Connect(_)) => {}
+        other => panic!("期望 Connect，实际 {other:?}"),
+    }
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(called.load(Ordering::Relaxed), 0, "写失败不得调用回调");
+
+    listener.stop();
+}
+
+#[test]
+fn lifecycle_timeout_is_written_to_metadata_and_differs_from_get_deadline() {
+    let target = unique_name("lifecycle_target");
+    let mut router = Router::new();
+    router.add("/timeout-echo", |req| {
+        let text = format!("{}", req.meta.timeout);
+        Response::ok(&req.meta.msg_uuid, text.into_bytes())
+    });
+    router.add("/slow200", |req| {
+        std::thread::sleep(Duration::from_millis(200));
+        Response::ok(&req.meta.msg_uuid, "done")
+    });
+    let server = Server::start(&target, router, ServerOptions::default()).expect("start");
+    let listener = start_listener(&unique_name("lifecycle_listener"));
+    let client = listener.async_client(&target);
+
+    // 空 meta.timeout：由 call_future 的生命周期上限补齐并写进请求元数据。
+    let req = Request::new("/timeout-echo");
+    assert_eq!(req.meta.timeout, 0);
+    let fut = client
+        .call_future(&req, Duration::from_millis(777))
+        .expect("send");
+    let resp = fut.get(Duration::from_secs(5)).expect("response");
+    assert_eq!(
+        resp.content,
+        b"777".to_vec(),
+        "生命周期上限必须作为缺省元数据超时发出"
+    );
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    // 显式 meta.timeout 不被覆盖：服务端 3s 不回，本地存根按 call_future 100ms 超时。
+    let mut explicit = Request::new("/slow200");
+    explicit.meta.timeout = 3000;
+    let fut = client
+        .call_future(&explicit, Duration::from_millis(100))
+        .expect("send");
+    match fut.get(Duration::from_secs(2)) {
+        Err(tyke_core::CoreError::Timeout) => {}
+        other => panic!("期望生命周期 Timeout，实际 {other:?}"),
+    }
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    // 生命周期 3s，但 get 只等 50ms：等待上限先到，立即取消存根与定时任务。
+    let req = Request::new("/slow200");
+    let fut = client
+        .call_future(&req, Duration::from_secs(3))
+        .expect("send");
+    let started = Instant::now();
+    assert_eq!(
+        fut.get(Duration::from_millis(50)),
+        Err(tyke_core::CoreError::Timeout)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(client.pending(), 0, "get 等待上限到期后必须立即清理存根");
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    // 让迟到响应/服务端处理器自然结束，确认没有残留。
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+    listener.stop();
+    server.stop();
+}
+
+#[test]
+fn listener_stop_fails_pending_futures_and_future_sends_promptly() {
+    let target = unique_name("stop_target");
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    let mut router = Router::new();
+    router.add("/block", move |req| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gate.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Response::ok(&req.meta.msg_uuid, "released")
+    });
+    let server = Server::start(&target, router, ServerOptions::default()).expect("start");
+    let listener = start_listener(&unique_name("stop_listener"));
+    let client = listener.async_client(&target);
+
+    let req = Request::new("/block");
+    let fut = client
+        .call_future(&req, Duration::from_secs(30))
+        .expect("send");
+    assert_eq!(client.pending(), 1);
+
+    let started = Instant::now();
+    listener.stop();
+    match fut.get(Duration::from_secs(2)) {
+        Err(tyke_core::CoreError::PeerClosed) => {}
+        other => panic!("期望 PeerClosed，实际 {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "关闭必须立即唤醒等待方"
+    );
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    // 监听器关闭后，异步句柄的所有发送都立即失败。
+    let started = Instant::now();
+    match client.call_future(&req, Duration::from_secs(30)) {
+        Err(tyke_core::CoreError::PeerClosed) => {}
+        other => panic!("期望 PeerClosed，实际 {other:?}"),
+    }
+    match client.call_callback(&req, Duration::from_secs(30), |_| {}) {
+        Err(tyke_core::CoreError::PeerClosed) => {}
+        other => panic!("期望 PeerClosed，实际 {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    release.store(true, Ordering::Release);
+    server.stop();
+}
+
+#[test]
+fn close_vs_register_overlap_is_linearized_and_leaves_no_residue() {
+    let target = unique_name("race_target");
+    let server = start_server(&target);
+    let listener = start_listener(&unique_name("race_listener"));
+    let client = Arc::new(listener.async_client(&target));
+
+    let outcome_errors = Arc::new(AtomicUsize::new(0));
+    let outcomes = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+    for _ in 0..6 {
+        let client = client.clone();
+        let outcome_errors = outcome_errors.clone();
+        let outcomes = outcomes.clone();
+        threads.push(std::thread::spawn(move || {
+            let req = Request::new("/api/demo/echo").with_content(b"race".to_vec());
+            for _ in 0..100 {
+                match client.call_future(&req, Duration::from_secs(2)) {
+                    Ok(fut) => {
+                        outcomes.fetch_add(1, Ordering::Relaxed);
+                        match fut.get(Duration::from_secs(3)) {
+                            Ok(resp) if resp.is_success() => {}
+                            Err(tyke_core::CoreError::PeerClosed) => {}
+                            other => {
+                                outcome_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("意外结果：{other:?}");
+                            }
+                        }
+                    }
+                    Err(tyke_core::CoreError::PeerClosed) => break,
+                    Err(other) => {
+                        outcome_errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("意外发送错误：{other:?}");
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    listener.stop();
+    for t in threads {
+        t.join().expect("worker join");
+    }
+    assert_eq!(outcome_errors.load(Ordering::Relaxed), 0);
+    assert!(outcomes.load(Ordering::Relaxed) > 0);
+    assert_eq!(client.pending(), 0, "关闭后不得残留存根");
+    assert_eq!(
+        listener.handlers().stubs().timer().pending(),
+        0,
+        "关闭后不得残留定时任务"
+    );
+    server.stop();
+}
+
+#[test]
+fn server_request_timeout_task_is_cancelled_when_handler_finishes_early() {
+    let target = unique_name("reqtimer_target");
+    let server = start_server(&target);
+    let mut client = connect(&target);
+
+    let req = Request::new("/api/demo/echo").with_content(b"fast".to_vec());
+    let resp = client.call(&req, Duration::from_secs(5)).expect("call");
+    assert!(resp.is_success());
+    assert_eq!(
+        server.handlers().stubs().timer().pending(),
+        0,
+        "处理器先完成时必须取消请求超时任务"
+    );
+
+    // 处理器超时后回包，等慢处理器真正返回，定时任务同样不残留。
+    let slow_target = unique_name("reqtimer_slow");
+    let mut router = Router::new();
+    router.add("/slow", |req| {
+        std::thread::sleep(Duration::from_millis(250));
+        Response::ok(&req.meta.msg_uuid, "late")
+    });
+    let slow_server =
+        Server::start(&slow_target, router, ServerOptions::default()).expect("start slow");
+    let mut slow_client = connect(&slow_target);
+    let mut req = Request::new("/slow");
+    req.meta.timeout = 50;
+    let resp = slow_client
+        .call(&req, Duration::from_secs(5))
+        .expect("call");
+    assert_eq!(resp.meta.status, StatusCode::Timeout as u32);
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(slow_server.handlers().stubs().timer().pending(), 0);
+
+    server.stop();
+    slow_server.stop();
+}
+
+#[test]
+fn panicking_callback_is_isolated_from_listener_and_other_callbacks() {
+    let target = unique_name("pancb_target");
+    let server = start_server(&target);
+    let listener = start_listener(&unique_name("pancb_listener"));
+    let client = listener.async_client(&target);
+
+    let req = Request::new("/api/demo/echo").with_content(b"boom".to_vec());
+    let (panic_tx, panic_rx) = std::sync::mpsc::channel::<()>();
+    client
+        .call_callback(&req, Duration::from_secs(5), move |_| {
+            // 显式同步点：回调真正进入后才 panic，测试据此等待该存根完成交付。
+            let _ = panic_tx.send(());
+            panic!("callback panic")
+        })
+        .expect("call_callback");
+
+    // 随后的正常回调必须照常收到响应。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req2 = Request::new("/api/demo/echo").with_content(b"ok".to_vec());
+    client
+        .call_callback(&req2, Duration::from_secs(5), move |result| {
+            let _ = tx.send(result.map(|r| r.content));
+        })
+        .expect("second call_callback");
+    let got = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("panic 之后其它回调仍应工作");
+    assert_eq!(got.expect("ok"), b"ok".to_vec());
+    // 两个响应可能乱序到达：等 panic 回调真正被调用（交付前存根已摘除），
+    // 才能断言两条存根与定时任务都已清空，避免把"响应还在路上"误判成泄漏。
+    panic_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("panic 回调应被调用一次");
+    assert_eq!(client.pending(), 0);
+    assert_eq!(listener.handlers().stubs().timer().pending(), 0);
+
+    listener.stop();
     server.stop();
 }

@@ -14,7 +14,7 @@ tyke-protocol  字节 ↔ 逻辑消息：28B 头、元数据 JSON、帧、分片
      ▲
 tyke-transport 纯字节 I/O：epoll(Linux) / IOCP(Windows) / AF_UNIX / 命名管道
      ▲
-tyke-core      业务语义：framework / router / filter / pubsub / stub
+tyke-core      业务语义：framework / router / filter / stub
 ```
 
 规则（由 `tyke-cpp/tests/arch_guard.py` 做三方一致性检查）：
@@ -23,7 +23,7 @@ tyke-core      业务语义：framework / router / filter / pubsub / stub
   （日志重放、跨语言对拍）单独使用；
 - `transport` 不解析协议：帧边界、分片重组、批量原子性全部经
   `common::FrameConsumer` 交给 `protocol`（与 C++ 改造后的结构一致）；
-- `core` 的纯逻辑部分（协议语义、路由、过滤器、订阅）不认识传输层；只有
+- `core` 的纯逻辑部分（路由、过滤器、存根）不认识传输层；只有
   `core::net`（`Client` / `Server` / `AsyncClient`）把 `tyke_transport::os` 的
   `ClientStream` / `ServerHandle` / `ServerOptions` 当作字节通道使用——传输层
   不因此认识 core。
@@ -65,9 +65,9 @@ tyke-core      业务语义：framework / router / filter / pubsub / stub
 | phase 5a | `tyke-core` 最小版：`Request`/`Response`（元数据含未知键透传）、精确+分组路由、`Client`（同步请求-响应 / 即发即弃）、`Server`；Rust↔Rust 6 个集成测试 | ✅ 完成 |
 | phase 5b | **core 层跨语言**：Rust `core_client` → C++ `tyke_server` / Go `examples/server`，接入 `run_all.py --only rust-cross` | ✅ 完成 |
 | phase 5c-1 | **Rust echo_server/echo_client 接入 cross 矩阵**：C++/Go ↔ Rust 双向各 2 项（长连接 + 大消息），共 8 项 | ✅ 完成 |
-| phase 5c-2a | **过滤器链**（请求前置可拒绝 / 响应后置逆序）+ **pubsub**（subscribe/unsubscribe/publish/event、按连接归属回收、投递失败即懒清理）；10 个 core 集成测试（4 个新增） | ✅ 完成 |
-| phase 5c-2b | stub/Future（回调、Future、超时清理）+ 指标快照（请求/拒绝/发布/事件/连接数） | ✅ 完成 |
-| phase 5c-3 | **core 语义对齐 C++/Go**：listener 模型（异步响应与事件拨号到 `async_uuid`）、5/6/7/8 回包类型、`meta.timeout` 由定时器执行、`ContentError`/`VersionIncompatible`/`Overloaded` 回包、发布不回包、元数据 `extras` 保留 JSON 原值 + `timestamp` | ✅ 完成 |
+| phase 5c-2a | **过滤器链**（请求前置可拒绝 / 响应后置逆序） | ✅ 完成 |
+| phase 5c-2b | stub/Future（回调、Future、超时清理）+ 指标快照（请求/拒绝/连接数） | ✅ 完成 |
+| phase 5c-3 | **core 语义对齐 C++/Go**：listener 模型（异步响应拨号到 `async_uuid`）、5/6/7/8 回包类型、`meta.timeout` 由定时器执行、`ContentError`/`VersionIncompatible`/`Overloaded` 回包、元数据 `extras` 保留 JSON 原值 + `timestamp` | ✅ 完成 |
 
 多 worker 的关键设计（与 C++ 对齐）：一个 epoll fd 被 `io_workers` 个线程共享，
 全部调用 `epoll_wait`；listener、wakeup eventfd 与每个客户端 fd 都注册
@@ -148,27 +148,26 @@ tyke-core      业务语义：framework / router / filter / pubsub / stub
 ## 4.2 core 层（phase 5a/5b/5c-3）
 
 - **`Request`/`Response`**：元数据字段与 C++/Go 同名（`module`/`route`/`msg_uuid`/
-  `async_uuid`/`content_type`/`timeout`/`topic`/`timestamp`；响应 `status`/`reason`/…），
+  `async_uuid`/`content_type`/`timeout`/`timestamp`；响应 `status`/`reason`/…），
   **未知键原样保留**（`extras: BTreeMap<String, serde_json::Value>`，数字/布尔/数组/
   对象不做字符串化）。`timestamp` 只在**发送时**刷新（UTC ISO-8601 毫秒），与
   C++/Go 一致。
 - **路由**：精确匹配 + `add_grouped(prefix, suffix)`（与 C++/Go 的
   `AddRouteHandler` 语义一致）；未命中回 `StatusCode::RouteError`。
 - **listener 模型（phase 5c-3）**：`async_uuid` 是**监听服务名**，不是发起请求的
-  那条连接。服务端对 2/3/4 类请求、以及事件，都**新建一条连接拨号到
+  那条连接。服务端对 2/3/4 类请求**新建一条连接拨号到
   `@tyke_<async_uuid>`** 写一条消息后关闭（与 C++ `Response::SendAsync()` / Go 同构）。
-  因此客户端要收异步响应或事件，必须在本进程起一个 `Server`：
+  因此客户端要收异步响应，必须在本进程起一个 `Server`：
   `let listener = Server::start(name, Router::new(), opts)?;` 然后用
-  `listener.async_client(target).call_future(..)` / `call_callback(..)`，事件则用
-  `listener.handlers().subscribe_event(topic, ..)`。响应/事件到达监听器后由
-  `handle_raw` 分派：6 类 → 响应路由（再兜底存根）、7/8 类 → 存根、12 类 → 事件处理器。
+  `listener.async_client(target).call_future(..)` / `call_callback(..)`。响应到达监听器后由
+  `handle_raw` 分派：6 类 → 响应路由（再兜底存根）、7/8 类 → 存根。
 - **`Client`**：同步请求-响应（等 `msg_uuid` **精确匹配**的响应；本地等待上限同时
   写进请求元数据的缺省 `timeout`，与 C++/Go `Send(addr, response, timeout_ms)` 一致）、
-  `send_async`（2 类，即发即弃）、`subscribe`/`unsubscribe`（9/10 类同步 ACK）、
-  `publish`（11 类，**不等回包**——C++/Go 服务端都不回）。
-- **`Server`**：`ServerFrameConsumer` → 解码 `Message` → 1/9/10/11/12 分别走
-  请求 / 订阅 / 发布 / 事件；回包类型由 `MessageType::reply_type()` 决定
+  `send_async`（2 类，即发即弃）。
+- **`Server`**：`ServerFrameConsumer` → 解码 `Message` → 1–4 类走请求；
+  回包类型由 `MessageType::reply_type()` 决定
   （1→5、2→6、3→7、4→8）；1 类沿原连接回包，2/3/4 类拨号到 `async_uuid`。
+  未定义编号由接收端消费整条、记录诊断且不回包。
 - **请求超时**：每条 1–4 类请求在 `TimerService`（单线程 + 最小堆）上挂一个任务，
   到点以 CAS 抢占"已回包"标记并回 `StatusCode::Timeout`（reason `timeout`）。
   处理器结果返回时再 CAS：失败说明已超时回包，结果丢弃（对齐 C++/Go 的
@@ -178,14 +177,10 @@ tyke-core      业务语义：framework / router / filter / pubsub / stub
   `ContentError`；协议版本不匹配 → 尽力解析元数据后回 `VersionIncompatible(10)`
   （而不是静默丢帧）；读侧队列超限 → 传输层调 core 的过载钩子回 `Overloaded(11)`
   （仅同步请求），随后写空即关闭连接。
-- **发布订阅**：订阅键是订阅方的 `async_uuid`；`Publish` **不回包**；事件按订阅者
-  拨号投递，失败即懒退订。订阅请求先 `mark_owner_closed`——订阅走的是短命控制连接，
-  连接断开时订阅转进程级而不是随连接回收（C++/Go 的 `MarkOwnerClosed` 同款）。
 - **跨语言验证（5b/5c-1/5c-3）**：
   - core 层：`run_all.py --only rust-cross` 对 C++ `tyke_server` 与 Go
-    `examples/server` 各跑 5 项——`-mode sync`（`/api/demo/echo`）、
-    `async`/`callback`/`future`（`/api/demo/async`，Rust 侧同时起本地监听器）
-    与 `pubsub`（topic `/demo/orders`），共 10 项全绿。
+    `examples/server` 各跑 4 项——`-mode sync`（`/api/demo/echo`）、
+    `async`/`callback`/`future`（`/api/demo/async`，Rust 侧同时起本地监听器）。
   - ipc 层：`crates/transport/examples/{echo_server,echo_client}` 已接入
     `run_all.py` 的 cross 套件，**C++/Go ↔ Rust 双向各 2 项共 8 项全绿**
     （长连接 20 条 + 大消息 7 种尺寸 1B…1MiB，含跨 64KiB 分片边界与 1MiB 上限）。
@@ -329,34 +324,19 @@ CARGO_TARGET_DIR=/c/Users/<user>/AppData/Local/Temp/tyke-target \
   8×20 并发、accept 容量与已建立连接数无关、并发建连下 `max_connections` 不被突破、
   停止幂等且清理 `.sock`）；
 - `crates/transport/tests/windows_pipe.rs`（强制管道 4 项，同上矩阵）；
-- `crates/core/tests/windows_core.rs`（17 项，覆盖同步/分组路由/5–8 类回包/版本与内容
-  校验/超时/发布订阅/Future 与回调/过载/过滤器）；
+- `crates/core/tests/windows_core.rs`（26 项，覆盖同步/分组路由/5–8 类回包/版本与内容
+  校验/超时/Future 与回调/过载/过滤器/未知消息裸帧、分片与批量拒绝）；
 - `crates/transport/tests/linux_echo.rs` 与 `linux_core.rs` 在 Windows 上为空壳，
   Linux 上照旧运行。
 
 
 ---
 
-## 8. phase 5c-2a / 5c-3：过滤器、pubsub 与 listener 投递的落地细节
+## 8. phase 5c-2a / 5c-3：过滤器与 listener 投递的落地细节
 
 - **过滤器链**：拆成 `RequestFilter`（可返回 `Verdict::Reject(status, reason)` 短路）
   与 `ResponseFilter`（**逆序**执行，洋葱模型）。C++/Go 用一个 `next()` 回调同时
   表达"前后各做一半"，Rust 用两个 trait 达到同样效果且不把控制流交给过滤器。
-- **pubsub 契约**（与 C++/Go 对齐）：
-  - 订阅者身份是元数据里的 `async_uuid`（字符串，不是连接号）；
-  - `Subscribe(9)` / `Unsubscribe(10)` 携带 `topic` + `async_uuid`，ACK 沿控制
-    连接以 5 类返回；
-  - `Publish(11)` 携带 `topic`，**不回包**；服务端向每个订阅者**拨号**推 `Event(12)`，
-    事件带 `async_uuid`（订阅者）、`topic`、`route`、`module` 与发布内容的
-    `content_type`；事件**不带发布者的 `msg_uuid`**（C++/Go 的 event 也不带）。
-  - 投递失败（监听器已死）→ **立即摘除该订阅**（C++/Go 同款懒清理，避免依赖断开回调）；
-  - 退订后若 topic 变空则回收 topic 键，避免名字无界增长。
-  - 订阅请求先 `mark_owner_closed(client_id)`：订阅进程通常用一条短命控制连接
-    发完就关，若不标记，连接断开时订阅会被当成"随连接回收"而立刻清掉，表现为
-    "subscribe 成功、publish 成功、订阅端永远收不到"。标记后断开时订阅转进程级，
-    由发布路径的懒清理兜底。
-- **未做**：`unsubscribe_owner`（整批回收某连接订阅）已实现且有单测，但传输后端
-  不暴露 disconnect 回调，因此生产路径上不会调用；进程级订阅靠懒清理回收。
 
 ### 已知待优化
 

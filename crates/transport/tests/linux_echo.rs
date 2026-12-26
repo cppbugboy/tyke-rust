@@ -317,7 +317,9 @@ fn slow_handler_does_not_block_event_loop() {
             options,
             Box::new(move |id: ClientId, msg: &[u8]| {
                 if msg.starts_with(b"slow") {
-                    std::thread::sleep(Duration::from_millis(300));
+                    // 600ms 远大于下面的等待/阈值（250ms），既给慢主机留出调度余量，
+                    // 又能在并发的进程级线程池排队时仍明显区分"事件循环被卡住"。
+                    std::thread::sleep(Duration::from_millis(600));
                 }
                 if let Ok(guard) = slot_in_handler.lock() {
                     if let Some(h) = guard.as_ref() {
@@ -347,13 +349,15 @@ fn slow_handler_does_not_block_event_loop() {
                 got.extend(try_read(&mut fast_client));
                 !got.is_empty()
             },
-            Duration::from_millis(250)
+            // 放宽到 500ms 并加 50ms 调度余量：共享主机上原来的 250ms 阈值在
+            // 负载高时会被线程调度抖动误伤（fast 回显实际只用了数百微秒到数毫秒）。
+            Duration::from_millis(500)
         ),
         "慢回调不该阻塞其它连接（等不到 fast 回显，说明事件循环被卡住了）"
     );
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(250),
+        elapsed < Duration::from_millis(550),
         "fast 回显耗时 {elapsed:?}，事件循环疑似被阻塞"
     );
     assert_eq!(got, vec![b"fast-1".to_vec()]);

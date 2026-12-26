@@ -106,6 +106,30 @@ cargo build --offline          # 走 .cargo/config.toml 里的 vendored-sources
 2. workspace 建好后，只要依赖声明与 `deps-probe/Cargo.toml` 一致，cargo 能从
    vendor 目录**离线解析**出新 lock，不需要再联网。
 
+### 打包完整源码包（含 vendor / 隐藏 .cargo / Cargo.lock）
+
+```bash
+python package-source.py --source . --out ../tyke-rust-source.tar.gz
+```
+
+该脚本先校验 `Cargo.lock` 与 `vendor/*/.cargo-checksum.json`（包校验和 + 每个文件
+sha256），确认包含全部 crates/docs/tools 及隐藏 `.cargo/config.toml`、`Cargo.lock`、
+`LICENSE`，再生成 POSIX tar.gz；解包后可执行：
+
+```bash
+CARGO_HOME=<空目录> cargo build --offline --workspace --all-targets --locked
+CARGO_HOME=<空目录> cargo test  --offline --workspace --all-targets --locked
+```
+
+### vendor 更新记录（本工作区）
+
+- 更新命令：`bash tyke-rust/tools/rust-vendor/generate-vendor.sh /tmp/vendor-out`
+- 结果（Windows，2026-12-22）：**blocked / 失败 (exit 101)**——当前环境无法解析
+  `index.crates.io`（`Could not resolve host: index.crates.io`），且内网 Nexus sparse
+  index 不提供 `.crate` 下载；`cargo generate-lockfile` 失败，未生成新的 `out/`。
+- 因此本次交付沿用仓库中已有的 14 个 vendored crate（`package-source.py` 校验通过），
+  未更新 vendor 内容；需要在可访问上游 registry 的机器上执行上述命令后重新打包。
+
 ## 版本说明
 
 - 直接依赖全部用 `=` 钉死（见 `deps-probe/Cargo.toml`）；

@@ -93,11 +93,11 @@ dependencies = [
 
 [[package]]
 name = "tyke-common"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tyke-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tyke-common",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "tyke-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tyke-common",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "tyke-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "tyke-common",

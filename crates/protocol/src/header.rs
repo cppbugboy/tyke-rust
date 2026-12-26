@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! 0x00  4  magic          "TYKE"
-//! 0x04  4  msg_type       消息类型（0–12）
+//! 0x04  4  msg_type       消息类型（0–8）
 //! 0x08  4  reserved[0]    协议版本（必须 == 1）
 //! 0x0C  4  reserved[1]    保留（必须为 0，本层不拒收，保持与 C++/Go 一致）
 //! 0x10  4  reserved[2]    保留（同上）
@@ -16,8 +16,8 @@
 //! 多校验一条就会和它们分歧（客户端能用、Rust 服务端拒收）。
 
 use tyke_common::{
-    MAX_CONTENT_LEN, MAX_METADATA_LEN, MessageType, PROTOCOL_HEADER_SIZE, PROTOCOL_MAGIC,
-    PROTOCOL_VERSION,
+    MAX_CONTENT_LEN, MAX_MESSAGE_LEN, MAX_METADATA_LEN, MessageType, PROTOCOL_HEADER_SIZE,
+    PROTOCOL_MAGIC, PROTOCOL_VERSION,
 };
 
 use crate::error::ProtocolError;
@@ -121,6 +121,15 @@ impl ProtocolHeader {
 
         let header = ProtocolHeader::new(msg_type, metadata_len, content_len);
         let total = header.total_len();
+        if total > MAX_MESSAGE_LEN as u64 {
+            return HeaderOutcome::Invalid {
+                discard: PROTOCOL_HEADER_SIZE as u32,
+                error: ProtocolError::MessageTooLarge {
+                    len: total as usize,
+                    max: MAX_MESSAGE_LEN,
+                },
+            };
+        }
         if (buf.len() as u64) < total {
             return HeaderOutcome::Incomplete;
         }
@@ -260,6 +269,33 @@ mod tests {
                 discard: 28,
                 error: ProtocolError::ContentTooLarge { .. }
             }
+        ));
+    }
+
+    #[test]
+    fn total_over_limit_is_invalid_before_completeness() {
+        // 各段单独合法但总和超过 1 MiB：头本身即可判定非法，不得返回 Incomplete。
+        let mut buf = sample().encode();
+        buf[20..24].copy_from_slice(&(MAX_METADATA_LEN as u32).to_le_bytes());
+        buf[24..28].copy_from_slice(
+            &((MAX_MESSAGE_LEN - PROTOCOL_HEADER_SIZE - MAX_METADATA_LEN + 1) as u32).to_le_bytes(),
+        );
+        assert!(matches!(
+            ProtocolHeader::decode(&buf),
+            HeaderOutcome::Invalid {
+                discard: 28,
+                error: ProtocolError::MessageTooLarge { .. }
+            }
+        ));
+        // 精确上限（只有头 + 元数据 + 内容恰好 1 MiB）且缓冲足够时 Ok。
+        let mut exact = sample().encode().to_vec();
+        let content = MAX_MESSAGE_LEN - PROTOCOL_HEADER_SIZE - MAX_METADATA_LEN;
+        exact[20..24].copy_from_slice(&(MAX_METADATA_LEN as u32).to_le_bytes());
+        exact[24..28].copy_from_slice(&(content as u32).to_le_bytes());
+        exact.resize(MAX_MESSAGE_LEN, 0);
+        assert!(matches!(
+            ProtocolHeader::decode(&exact),
+            HeaderOutcome::Ok { consumed, .. } if consumed as usize == MAX_MESSAGE_LEN
         ));
     }
 

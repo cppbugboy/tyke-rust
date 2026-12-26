@@ -66,10 +66,59 @@ mod platform_impl {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    fn select_transport(choice: &str) -> Result<(), String> {
+        match choice {
+            "auto" | "" => Ok(()),
+            "pipe" => {
+                tyke_transport::os::set_af_unix_enabled(false);
+                Ok(())
+            }
+            "afunix" => {
+                if tyke_transport::os::af_unix_available() {
+                    Ok(())
+                } else {
+                    Err("AF_UNIX 不可用，无法使用 -transport afunix".to_owned())
+                }
+            }
+            other => Err(format!("未知 transport {other}（期望 auto|afunix|pipe）")),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn select_transport(choice: &str) -> Result<(), String> {
+        match choice {
+            "auto" | "afunix" | "" => Ok(()),
+            "pipe" => Err("Windows 命名管道仅在 Windows 可用".to_owned()),
+            other => Err(format!("未知 transport {other}（期望 auto|afunix|pipe）")),
+        }
+    }
+
+    fn transport_name() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            if tyke_transport::os::af_unix_available() {
+                "AF_UNIX (IOCP)"
+            } else {
+                "named pipe (IOCP)"
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "unix domain socket (epoll)"
+        }
+    }
+
     pub fn run() -> std::process::ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let addr = arg(&args, "-addr", "tyke_demo_echo");
         let mode = arg(&args, "-mode", "long");
+        let transport = arg(&args, "-transport", "auto");
+        if let Err(e) = select_transport(&transport) {
+            eprintln!("[echo_client] transport: {e}");
+            return std::process::ExitCode::from(2);
+        }
+        println!("[echo_client] transport={}", transport_name());
 
         let result = match mode.as_str() {
             "long" => mode_long(&addr),

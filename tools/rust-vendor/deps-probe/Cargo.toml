@@ -2,7 +2,6 @@
 name = "tyke-rust-deps-probe"
 version = "0.0.0"
 edition = "2021"
-publish = false
 
 # 这个清单的唯一作用：**把 tyke-rust 将来会用到的依赖及其 feature 精确定下来**，
 # 以便在能上网的机器上 `cargo vendor` 出离线依赖树。

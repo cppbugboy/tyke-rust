@@ -23,6 +23,178 @@ use tyke_common::MAX_METADATA_LEN;
 
 use crate::error::ProtocolError;
 
+/// 9 个保留键：请求 7 键与响应 9 键的并集（PROTOCOL.md §6.1）。
+///
+/// 自定义 headers 里的这些键既不能覆盖已知字段，也不能进入 headers。
+pub const RESERVED_METADATA_KEYS: &[&str] = &[
+    "module",
+    "route",
+    "msg_uuid",
+    "async_uuid",
+    "content_type",
+    "timestamp",
+    "timeout",
+    "status",
+    "reason",
+];
+
+const REQUEST_STRING_KEYS: &[&str] = &[
+    "module",
+    "route",
+    "msg_uuid",
+    "async_uuid",
+    "content_type",
+    "timestamp",
+];
+
+const RESPONSE_STRING_KEYS: &[&str] = &[
+    "module",
+    "route",
+    "msg_uuid",
+    "async_uuid",
+    "content_type",
+    "timestamp",
+    "reason",
+];
+
+/// JSON 数字 token 是否是不含 `.`/`e`/`E` 的整数（Go 侧 `strictJSONIntegerToken` 同规则）。
+fn is_integer_token(raw: &str) -> bool {
+    !raw.is_empty() && !raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+}
+
+/// 校验解码得到的数值在协议支持域内（PROTOCOL.md §6.1）：
+/// 整数 token 必须落在 `-2^63 .. 2^64-1`，浮点 token 必须可表示为有限 binary64。
+fn validate_decoded_number(n: &serde_json::Number) -> Result<(), ProtocolError> {
+    let raw = n.as_str();
+    if is_integer_token(raw) {
+        if raw.starts_with('-') {
+            if raw.parse::<i64>().is_err() {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("integer {raw} is out of range for int64"),
+                });
+            }
+        } else if raw.parse::<i64>().is_err() && raw.parse::<u64>().is_err() {
+            return Err(ProtocolError::MetadataValueOutOfDomain {
+                detail: format!("integer {raw} is out of range for uint64"),
+            });
+        }
+    } else if n.as_f64().is_none() {
+        return Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: format!("number {raw} is not a finite binary64"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_encoded_number(n: &serde_json::Number) -> Result<(), ProtocolError> {
+    validate_decoded_number(n).map_err(|e| match e {
+        ProtocolError::MetadataValueOutOfDomain { detail } => {
+            ProtocolError::MetadataEncodeFailed { detail }
+        }
+        other => other,
+    })
+}
+
+fn walk_numbers(value: &Value, encode: bool) -> Result<(), ProtocolError> {
+    match value {
+        Value::Number(n) => {
+            if encode {
+                validate_encoded_number(n)
+            } else {
+                validate_decoded_number(n)
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_numbers(item, encode)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                walk_numbers(v, encode)?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+    }
+}
+
+/// 已知字段必须是 JSON 字符串；缺失取 `""`，`null`/类型不符判非法。
+fn check_string_field(map: &Map<String, Value>, key: &str) -> Result<(), ProtocolError> {
+    match map.get(key) {
+        None | Some(Value::String(_)) => Ok(()),
+        Some(_) => Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: format!("known field \"{key}\" must be a JSON string"),
+        }),
+    }
+}
+
+/// 已知非负整数（`timeout`）：token 必须是整数且非负，缺失取 0。
+fn check_uint64_field(map: &Map<String, Value>, key: &str) -> Result<(), ProtocolError> {
+    match map.get(key) {
+        None => Ok(()),
+        Some(Value::Number(n)) => {
+            let raw = n.as_str();
+            if !is_integer_token(raw) {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"{key}\" must be a JSON integer, got {raw}"),
+                });
+            }
+            if raw.starts_with('-') {
+                // JSON 整数字面量 "-0" 的数值为 0，属于非负整数；其余负号 token 拒绝。
+                if raw == "-0" {
+                    return Ok(());
+                }
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"{key}\" must be a non-negative integer"),
+                });
+            }
+            if raw.parse::<u64>().is_err() {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"{key}\" out of range for uint64: {raw}"),
+                });
+            }
+            Ok(())
+        }
+        Some(other) => Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: format!("known field \"{key}\" must be a JSON integer, got {other}"),
+        }),
+    }
+}
+
+/// 已知整数（`status`）必须在 `[0, 2^32-1]`，缺失取 0。
+fn check_status_field(map: &Map<String, Value>) -> Result<(), ProtocolError> {
+    match map.get("status") {
+        None => Ok(()),
+        Some(Value::Number(n)) => {
+            let raw = n.as_str();
+            if !is_integer_token(raw) {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"status\" must be a JSON integer, got {raw}"),
+                });
+            }
+            let out_of_range = || ProtocolError::MetadataValueOutOfDomain {
+                detail: format!("known field \"status\" out of range [0, 4294967295]: {raw}"),
+            };
+            if raw.starts_with('-') {
+                return if raw.parse::<i64>() == Ok(0) {
+                    Ok(())
+                } else {
+                    Err(out_of_range())
+                };
+            }
+            match raw.parse::<u64>() {
+                Ok(v) if v <= u32::MAX as u64 => Ok(()),
+                _ => Err(out_of_range()),
+            }
+        }
+        Some(other) => Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: format!("known field \"status\" must be a JSON integer, got {other}"),
+        }),
+    }
+}
+
 /// 元数据：一个有序（字典序）的 JSON 对象。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metadata(Map<String, Value>);
@@ -122,8 +294,42 @@ impl Metadata {
         self.0.iter()
     }
 
-    /// 序列化为 JSON 字节，并校验 256 KiB 上限。
+    /// 按已知字段规则校验（请求方向：7 个字符串字段 + `timeout`；请求中的
+    /// `status`/`reason` 不校验、不保留）。
+    pub fn validate_request_fields(&self) -> Result<(), ProtocolError> {
+        for key in REQUEST_STRING_KEYS {
+            check_string_field(&self.0, key)?;
+        }
+        check_uint64_field(&self.0, "timeout")?;
+        Ok(())
+    }
+
+    /// 按已知字段规则校验（响应方向：7 个字符串字段 + `reason` + `timeout` + `status`）。
+    pub fn validate_response_fields(&self) -> Result<(), ProtocolError> {
+        for key in RESPONSE_STRING_KEYS {
+            check_string_field(&self.0, key)?;
+        }
+        check_uint64_field(&self.0, "timeout")?;
+        check_status_field(&self.0)?;
+        Ok(())
+    }
+
+    /// 全部值都必须在协议支持域内（整数/浮点范围）。
+    pub fn validate_domain(&self) -> Result<(), ProtocolError> {
+        for v in self.0.values() {
+            walk_numbers(v, false)?;
+        }
+        Ok(())
+    }
+
+    /// 序列化为 JSON 字节，并校验支持域与 256 KiB 上限。
+    ///
+    /// 支持域之外的值（整数超出 `int64`/`uint64`、浮点溢出为非有限值）返回
+    /// `MetadataEncodeFailed`（映射到 `EncodeFailed`(18)），不产生帧。
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        for v in self.0.values() {
+            walk_numbers(v, true)?;
+        }
         let bytes = serde_json::to_vec(&Value::Object(self.0.clone())).map_err(|e| {
             ProtocolError::MetadataInvalidJson {
                 detail: e.to_string(),
@@ -155,7 +361,12 @@ impl Metadata {
                 detail: e.to_string(),
             })?;
         match value {
-            Value::Object(map) => Ok(Self(map)),
+            Value::Object(map) => {
+                for v in map.values() {
+                    walk_numbers(v, false)?;
+                }
+                Ok(Self(map))
+            }
             _ => Err(ProtocolError::MetadataNotObject),
         }
     }
@@ -224,6 +435,152 @@ mod tests {
             m.encode().unwrap_err(),
             ProtocolError::MetadataTooLarge { .. }
         ));
+    }
+
+    #[test]
+    fn decode_rejects_out_of_domain_numbers_and_lone_surrogates() {
+        assert!(matches!(
+            Metadata::decode(br#"{"n":18446744073709551616}"#).unwrap_err(),
+            ProtocolError::MetadataValueOutOfDomain { .. }
+        ));
+        assert!(matches!(
+            Metadata::decode(br#"{"n":-9223372036854775809}"#).unwrap_err(),
+            ProtocolError::MetadataValueOutOfDomain { .. }
+        ));
+        assert!(matches!(
+            Metadata::decode(br#"{"n":1e400}"#).unwrap_err(),
+            ProtocolError::MetadataValueOutOfDomain { .. }
+        ));
+        assert!(matches!(
+            Metadata::decode(br#"{"n":-1e400}"#).unwrap_err(),
+            ProtocolError::MetadataValueOutOfDomain { .. }
+        ));
+        assert!(matches!(
+            Metadata::decode(br#"{"x":"\ud800"}"#).unwrap_err(),
+            ProtocolError::MetadataInvalidJson { .. }
+        ));
+        // 规范内极值可解码且保持精确
+        let m = Metadata::decode(
+            br#"{"max":18446744073709551615,"min":-9223372036854775808,"big":9007199254740993}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(m.encode().unwrap()).unwrap(),
+            r#"{"big":9007199254740993,"max":18446744073709551615,"min":-9223372036854775808}"#
+        );
+        // 有限浮点可解码
+        assert!(Metadata::decode(br#"{"f":1e308,"g":-0.0,"h":1e2}"#).is_ok());
+    }
+
+    #[test]
+    fn encode_rejects_out_of_domain_numbers_with_encode_failed() {
+        let mut m = Metadata::new();
+        m.insert_value("n", serde_json::from_str("18446744073709551616").unwrap());
+        assert!(matches!(
+            m.encode().unwrap_err(),
+            ProtocolError::MetadataEncodeFailed { .. }
+        ));
+        let mut m = Metadata::new();
+        m.insert_value("n", serde_json::from_str("1e400").unwrap());
+        assert!(matches!(
+            m.encode().unwrap_err(),
+            ProtocolError::MetadataEncodeFailed { .. }
+        ));
+        // 非有限 f64 经 Value::from 变成 null（serde_json 语义），不会产生非法数字
+        let mut m = Metadata::new();
+        m.insert_value("nil", Value::from(f64::NAN));
+        assert_eq!(
+            String::from_utf8(m.encode().unwrap()).unwrap(),
+            r#"{"nil":null}"#
+        );
+    }
+
+    #[test]
+    fn known_field_validation_distinguishes_directions() {
+        // 请求方向：module 必须字符串；status/reason 不校验
+        assert!(
+            Metadata::decode(br#"{"module":123}"#)
+                .unwrap()
+                .validate_request_fields()
+                .is_err()
+        );
+        assert!(
+            Metadata::decode(br#"{"module":null}"#)
+                .unwrap()
+                .validate_request_fields()
+                .is_err()
+        );
+        assert!(
+            Metadata::decode(br#"{"timeout":-1}"#)
+                .unwrap()
+                .validate_request_fields()
+                .is_err()
+        );
+        assert!(
+            Metadata::decode(br#"{"timeout":1.0}"#)
+                .unwrap()
+                .validate_request_fields()
+                .is_err()
+        );
+        assert!(Metadata::decode(br#"{"timeout":18446744073709551616}"#).is_err());
+        assert!(
+            Metadata::decode(br#"{"status":"x"}"#)
+                .unwrap()
+                .validate_request_fields()
+                .is_ok()
+        );
+        assert!(
+            Metadata::decode(br#"{"module":123,"timeout":5}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_err()
+        );
+        // 响应方向：reason 字符串、status 0..2^32-1
+        assert!(
+            Metadata::decode(br#"{"reason":1}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_err()
+        );
+        assert!(
+            Metadata::decode(br#"{"status":4294967296}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_err()
+        );
+        assert!(
+            Metadata::decode(br#"{"status":-1}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_err()
+        );
+        assert!(
+            Metadata::decode(br#"{"status":4294967295}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_ok()
+        );
+        // 缺失取默认，合法
+        assert!(Metadata::new().validate_request_fields().is_ok());
+        assert!(
+            Metadata::decode(br#"{"status":0,"timeout":0,"reason":""}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_ok()
+        );
+        // JSON 整数字面量 -0 的数值为 0（§6.1/§6.3）：timeout/status 均按 0 接受
+        assert!(
+            Metadata::decode(br#"{"timeout":-0}"#)
+                .unwrap()
+                .validate_request_fields()
+                .is_ok()
+        );
+        assert!(
+            Metadata::decode(br#"{"status":-0}"#)
+                .unwrap()
+                .validate_response_fields()
+                .is_ok()
+        );
     }
 
     #[test]

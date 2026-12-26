@@ -98,6 +98,8 @@ pub struct ConsumeOutcome {
     pub got_message: bool,
     /// 协议错误原因（`None` 表示成功）。
     pub error: Option<String>,
+    /// 协议错误的机器可读分类（与 C++/Go 内部错误码数值一致）。
+    pub error_kind: Option<crate::TransportError>,
 }
 
 impl ConsumeOutcome {
@@ -105,13 +107,19 @@ impl ConsumeOutcome {
         Self {
             got_message,
             error: None,
+            error_kind: None,
         }
     }
 
     pub fn failed(reason: impl Into<String>) -> Self {
+        Self::failed_with(crate::TransportError::ProtocolError, reason)
+    }
+
+    pub fn failed_with(kind: crate::TransportError, reason: impl Into<String>) -> Self {
         Self {
             got_message: false,
             error: Some(reason.into()),
+            error_kind: Some(kind),
         }
     }
 

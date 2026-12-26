@@ -31,6 +31,8 @@ pub enum ProtocolError {
     BadFrameLength { total_len: u32 },
     /// 分片载荷不足 8 字节（缺 `[total_size][offset]` 头）。
     FragmentPayloadTooShort { len: usize },
+    /// 分片 `total_size` 为 0（空消息不通过分片传输）。
+    FragmentTotalZero,
     /// 分片 `total_size` 中途变化。
     FragmentTotalChanged { prev: u32, now: u32 },
     /// 分片 `offset` 与已接收字节数不符（重复/空洞/乱序）。
@@ -55,6 +57,10 @@ pub enum ProtocolError {
     MetadataInvalidJson { detail: String },
     /// 元数据段是合法 JSON 但不是对象。
     MetadataNotObject,
+    /// 元数据里的数值不在协议支持域内（整数超出 `int64`/`uint64`、浮点溢出为非有限值）。
+    MetadataValueOutOfDomain { detail: String },
+    /// 元数据编码失败：值不在协议支持域内（整数越界、非有限浮点等），不产生帧。
+    MetadataEncodeFailed { detail: String },
 }
 
 impl fmt::Display for ProtocolError {
@@ -77,6 +83,7 @@ impl fmt::Display for ProtocolError {
             Self::FrameTooLarge { len, max } => write!(f, "帧载荷过长：{len} > {max}"),
             Self::BadFrameLength { total_len } => write!(f, "帧长度字段非法：{total_len}"),
             Self::FragmentPayloadTooShort { len } => write!(f, "分片载荷过短：{len} < 8"),
+            Self::FragmentTotalZero => write!(f, "分片 total_size 不得为 0"),
             Self::FragmentTotalChanged { prev, now } => {
                 write!(f, "分片 total_size 中途变化：{prev} -> {now}")
             }
@@ -106,6 +113,10 @@ impl fmt::Display for ProtocolError {
             Self::BatchMalformed { offset } => write!(f, "批量帧载荷损坏，偏移 {offset}"),
             Self::MetadataInvalidJson { detail } => write!(f, "元数据不是合法 JSON：{detail}"),
             Self::MetadataNotObject => write!(f, "元数据必须是 JSON 对象"),
+            Self::MetadataValueOutOfDomain { detail } => {
+                write!(f, "元数据数值不在协议支持域内：{detail}")
+            }
+            Self::MetadataEncodeFailed { detail } => write!(f, "元数据编码失败：{detail}"),
         }
     }
 }

@@ -6,16 +6,16 @@
 //! - 不知道 socket、帧、分片（那是 `tyke-transport` 与 `tyke-protocol` 的事）；
 //! - 因此主体逻辑可以被单测完全覆盖（协议层构造字节，不碰 OS）。
 //!
-//! ## listener 模型（异步响应与事件怎么回来）
+//! ## listener 模型（异步响应怎么回来）
 //!
 //! 与 C++/Go 相同：请求元数据里的 `async_uuid` 是**调用方自己的监听服务名**。
 //! 服务端处理 2/3/4 类请求后，到点/完成时**拨号到 `@tyke_<async_uuid>`** 写回
-//! 6/7/8 类响应；发布事件同理。因此：
+//! 6/7/8 类响应。因此：
 //!
 //! ```text
-//! 想收异步响应或事件 → 先在本进程起一个 Server（哪怕路由为空），
-//!                      用 server.async_client(target) 发请求，
-//!                      用 server.handlers() 注册事件/响应处理器。
+//! 想收异步响应 → 先在本进程起一个 Server（哪怕路由为空），
+//!                用 server.async_client(target) 发请求，
+//!                用 server.handlers() 注册响应处理器。
 //! ```
 //!
 //! 同步请求（1 类）不受影响：响应沿发起请求的那条连接原路返回。
@@ -23,8 +23,8 @@
 //! ## 元数据字段（PROTOCOL.md 是权威）
 //!
 //! 请求元数据：`module` / `route` / `msg_uuid` / `async_uuid` / `content_type`
-//! / `timeout` / `topic` / `timestamp`；响应元数据：`status` / `reason` /
-//! `msg_uuid` / `async_uuid` / `content_type` / `topic` / `route` / `module`
+//! / `timeout` / `timestamp`；响应元数据：`status` / `reason` /
+//! `msg_uuid` / `async_uuid` / `content_type` / `route` / `module`
 //! / `timestamp`。**未知键原样保留**（JSON 值不做字符串化），存在 `extras` 里。
 //!
 //! ## 超时
@@ -38,7 +38,6 @@
 pub mod filters;
 pub mod handlers;
 pub mod metrics;
-pub mod pubsub;
 pub mod stub;
 pub mod time;
 pub mod timer;
@@ -47,13 +46,12 @@ pub mod timer;
 pub(crate) mod delivery;
 
 pub use filters::{Filters, RequestFilter, ResponseFilter, Verdict};
-pub use handlers::{ClientHandlers, EventHandler, ResponseRouter};
+pub use handlers::{ClientHandlers, ResponseRouter};
 pub use metrics::{Metrics, MetricsSnapshot};
-pub use pubsub::{PubSub, SubscriberId};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use stub::AsyncClient;
 pub use stub::{ResponseFuture, StubRegistry};
-pub use timer::TimerService;
+pub use timer::{FakeClock, TimerHandle, TimerService};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -61,7 +59,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use tyke_common::{MAX_CONTENT_LEN, MessageType, StatusCode};
-use tyke_protocol::{Message, Metadata};
+use tyke_protocol::{Message, Metadata, ProtocolError};
 
 // ---------------------------------------------------------------------------
 // 元数据
@@ -76,7 +74,6 @@ pub struct RequestMeta {
     pub async_uuid: String,
     pub content_type: String,
     pub timeout: u64,
-    pub topic: String,
     /// 发送时刻（UTC，`YYYY-MM-DDTHH:MM:SS.mmmZ`）；发送前由发送方刷新。
     pub timestamp: String,
     /// 未知键原样保留，编回去时不能丢（前向兼容）。
@@ -94,8 +91,6 @@ pub struct ResponseMeta {
     /// 请求方声明的超时（毫秒）。C++/Go 的响应元数据也带这个键；调用方没设置时
     /// 为 0（不写进元数据，对端读到缺省值 0，语义相同）。
     pub timeout: u64,
-    /// 事件推送用：`kEvent` 消息必须带 topic（与 C++ `Response::SetTopic` 一致）。
-    pub topic: String,
     /// 异步响应用：对端（C++/Go）的响应路由按 route 分派，必须带回请求的 route。
     pub route: String,
     pub module: String,
@@ -103,30 +98,18 @@ pub struct ResponseMeta {
     pub extras: BTreeMap<String, Value>,
 }
 
-/// 请求元数据里的已知键（其余进 `extras`）。
-const REQUEST_META_KEYS: &[&str] = &[
+/// 9 个保留键的并集（PROTOCOL.md §6.1）：请求与响应的 `extras` 都不能保存
+/// 这些键，重新编码时也不能让 `extras` 覆盖已知字段。
+const RESERVED_META_KEYS: &[&str] = &[
     "module",
     "route",
     "msg_uuid",
     "async_uuid",
     "content_type",
     "timeout",
-    "topic",
     "timestamp",
-];
-
-/// 响应元数据里的已知键（其余进 `extras`）。
-const RESPONSE_META_KEYS: &[&str] = &[
     "status",
     "reason",
-    "msg_uuid",
-    "async_uuid",
-    "content_type",
-    "timeout",
-    "topic",
-    "route",
-    "module",
-    "timestamp",
 ];
 
 macro_rules! get_str {
@@ -137,30 +120,119 @@ macro_rules! get_str {
 
 /// 把未知键收集进 `extras`（**保留 JSON 原值**：数字仍是数字、对象仍是对象，
 /// 不做字符串化——否则对端收到的是被改型的元数据）。
-fn collect_extras(m: &Metadata, known: &[&str], extras: &mut BTreeMap<String, Value>) {
+fn collect_extras(m: &Metadata, extras: &mut BTreeMap<String, Value>) {
     for (k, v) in m.iter() {
-        if known.contains(&k.as_str()) {
+        if RESERVED_META_KEYS.contains(&k.as_str()) {
             continue;
         }
         extras.insert(k.clone(), v.clone());
     }
 }
 
+/// 已知字段严格读取：缺失取默认，`null`/类型不符/越界报错（PROTOCOL.md §6.1）。
+fn strict_known_str(m: &Metadata, key: &str) -> Result<String, ProtocolError> {
+    match m.get(key) {
+        None => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: format!("known field \"{key}\" must be a JSON string"),
+        }),
+    }
+}
+
+fn strict_known_uint64(m: &Metadata, key: &str) -> Result<u64, ProtocolError> {
+    match m.get(key) {
+        None => Ok(0),
+        Some(Value::Number(n)) => {
+            let raw = n.as_str();
+            if raw.is_empty() || raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"{key}\" must be a JSON integer, got {raw}"),
+                });
+            }
+            if raw.starts_with('-') {
+                // JSON 整数字面量 "-0" 的数值为 0，属于非负整数；其余负号 token 拒绝。
+                if raw == "-0" {
+                    return Ok(0);
+                }
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"{key}\" must be a non-negative integer"),
+                });
+            }
+            raw.parse::<u64>()
+                .map_err(|_| ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"{key}\" out of range for uint64: {raw}"),
+                })
+        }
+        Some(_) => Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: format!("known field \"{key}\" must be a JSON integer"),
+        }),
+    }
+}
+
+fn strict_known_status(m: &Metadata) -> Result<u32, ProtocolError> {
+    match m.get("status") {
+        None => Ok(0),
+        Some(Value::Number(n)) => {
+            let raw = n.as_str();
+            if raw.is_empty() || raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"status\" must be a JSON integer, got {raw}"),
+                });
+            }
+            let v = raw
+                .parse::<i128>()
+                .map_err(|_| ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"status\" out of range [0, 4294967295]: {raw}"),
+                })?;
+            if !(0..=u32::MAX as i128).contains(&v) {
+                return Err(ProtocolError::MetadataValueOutOfDomain {
+                    detail: format!("known field \"status\" out of range [0, 4294967295]: {raw}"),
+                });
+            }
+            Ok(v as u32)
+        }
+        Some(_) => Err(ProtocolError::MetadataValueOutOfDomain {
+            detail: "known field \"status\" must be a JSON integer".to_owned(),
+        }),
+    }
+}
+
 impl RequestMeta {
-    fn from_metadata(m: &Metadata) -> Self {
+    /// 严格从元数据构造：已知字段类型/范围不符报错；请求元数据里的
+    /// `status`/`reason` 不进入 `extras`，也不保留。
+    pub fn try_from_metadata(m: &Metadata) -> Result<Self, ProtocolError> {
         let mut out = Self {
-            module: get_str!(m, "module"),
-            route: get_str!(m, "route"),
-            msg_uuid: get_str!(m, "msg_uuid"),
-            async_uuid: get_str!(m, "async_uuid"),
-            content_type: get_str!(m, "content_type"),
-            topic: get_str!(m, "topic"),
-            timestamp: get_str!(m, "timestamp"),
-            timeout: m.get_u64("timeout").unwrap_or(0),
+            module: strict_known_str(m, "module")?,
+            route: strict_known_str(m, "route")?,
+            msg_uuid: strict_known_str(m, "msg_uuid")?,
+            async_uuid: strict_known_str(m, "async_uuid")?,
+            content_type: strict_known_str(m, "content_type")?,
+            timestamp: strict_known_str(m, "timestamp")?,
+            timeout: strict_known_uint64(m, "timeout")?,
             extras: BTreeMap::new(),
         };
-        collect_extras(m, REQUEST_META_KEYS, &mut out.extras);
-        out
+        collect_extras(m, &mut out.extras);
+        Ok(out)
+    }
+
+    fn from_metadata(m: &Metadata) -> Self {
+        Self::try_from_metadata(m).unwrap_or_else(|_| {
+            // 容错路径（只用于已通过 Message::decode 校验的元数据之外的旧调用）：
+            // 已知字段只取类型正确者，未知键仍原样保留。
+            let mut out = Self {
+                module: get_str!(m, "module"),
+                route: get_str!(m, "route"),
+                msg_uuid: get_str!(m, "msg_uuid"),
+                async_uuid: get_str!(m, "async_uuid"),
+                content_type: get_str!(m, "content_type"),
+                timestamp: get_str!(m, "timestamp"),
+                timeout: m.get_u64("timeout").unwrap_or(0),
+                extras: BTreeMap::new(),
+            };
+            collect_extras(m, &mut out.extras);
+            out
+        })
     }
 
     /// 写进协议层元数据（空字段不写，保持字节紧凑）。
@@ -181,9 +253,6 @@ impl RequestMeta {
         if !self.content_type.is_empty() {
             m.insert_str("content_type", self.content_type.clone());
         }
-        if !self.topic.is_empty() {
-            m.insert_str("topic", self.topic.clone());
-        }
         if self.timeout != 0 {
             m.insert_u64("timeout", self.timeout);
         }
@@ -191,6 +260,9 @@ impl RequestMeta {
             m.insert_str("timestamp", self.timestamp.clone());
         }
         for (k, v) in &self.extras {
+            if RESERVED_META_KEYS.contains(&k.as_str()) || m.get(k).is_some() {
+                continue;
+            }
             m.insert_value(k, v.clone());
         }
         m
@@ -198,22 +270,41 @@ impl RequestMeta {
 }
 
 impl ResponseMeta {
-    fn from_metadata(m: &Metadata) -> Self {
+    /// 严格从元数据构造：已知字段类型/范围不符报错。
+    pub fn try_from_metadata(m: &Metadata) -> Result<Self, ProtocolError> {
         let mut out = Self {
-            status: m.get_u64("status").unwrap_or(0) as u32,
-            reason: get_str!(m, "reason"),
-            msg_uuid: get_str!(m, "msg_uuid"),
-            async_uuid: get_str!(m, "async_uuid"),
-            content_type: get_str!(m, "content_type"),
-            topic: get_str!(m, "topic"),
-            route: get_str!(m, "route"),
-            module: get_str!(m, "module"),
-            timestamp: get_str!(m, "timestamp"),
-            timeout: m.get_u64("timeout").unwrap_or(0),
+            status: strict_known_status(m)?,
+            reason: strict_known_str(m, "reason")?,
+            msg_uuid: strict_known_str(m, "msg_uuid")?,
+            async_uuid: strict_known_str(m, "async_uuid")?,
+            content_type: strict_known_str(m, "content_type")?,
+            route: strict_known_str(m, "route")?,
+            module: strict_known_str(m, "module")?,
+            timestamp: strict_known_str(m, "timestamp")?,
+            timeout: strict_known_uint64(m, "timeout")?,
             extras: BTreeMap::new(),
         };
-        collect_extras(m, RESPONSE_META_KEYS, &mut out.extras);
-        out
+        collect_extras(m, &mut out.extras);
+        Ok(out)
+    }
+
+    fn from_metadata(m: &Metadata) -> Self {
+        Self::try_from_metadata(m).unwrap_or_else(|_| {
+            let mut out = Self {
+                status: m.get_u64("status").unwrap_or(0) as u32,
+                reason: get_str!(m, "reason"),
+                msg_uuid: get_str!(m, "msg_uuid"),
+                async_uuid: get_str!(m, "async_uuid"),
+                content_type: get_str!(m, "content_type"),
+                route: get_str!(m, "route"),
+                module: get_str!(m, "module"),
+                timestamp: get_str!(m, "timestamp"),
+                timeout: m.get_u64("timeout").unwrap_or(0),
+                extras: BTreeMap::new(),
+            };
+            collect_extras(m, &mut out.extras);
+            out
+        })
     }
 
     pub fn to_metadata(&self) -> Metadata {
@@ -231,9 +322,6 @@ impl ResponseMeta {
         if !self.content_type.is_empty() {
             m.insert_str("content_type", self.content_type.clone());
         }
-        if !self.topic.is_empty() {
-            m.insert_str("topic", self.topic.clone());
-        }
         if self.timeout != 0 {
             m.insert_u64("timeout", self.timeout);
         }
@@ -247,6 +335,9 @@ impl ResponseMeta {
             m.insert_str("timestamp", self.timestamp.clone());
         }
         for (k, v) in &self.extras {
+            if RESERVED_META_KEYS.contains(&k.as_str()) || m.get(k).is_some() {
+                continue;
+            }
             m.insert_value(k, v.clone());
         }
         m
@@ -258,11 +349,44 @@ impl ResponseMeta {
 // ---------------------------------------------------------------------------
 
 /// 一次请求。
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// 除 `meta` / `content` 外带有两个私有字段，用来区分**隐式关联 ID**（`Request::new`
+/// 自动生成、或调用方清空）与**显式关联 ID**（调用方改写 `meta.msg_uuid`），并记录
+/// 自动 ID 已被发送过几次：
+///
+/// - 同步 `Client::call` 等原样使用 `meta.msg_uuid`（`Request::new` 生成的 ID 即本次
+///   请求 ID，保持既有行为）；
+/// - 异步 [`AsyncClient`] 的隐式 ID 具有"每次发送"语义：首次发送使用 `Request::new`
+///   分配的 ID，同一 `Request` 再次发送（并发或顺序复用）会分配新的 `msg_uuid`；
+///   调用方改写的显式 ID 原样使用，重复注册返回 [`CoreError::Duplicate`]。
+///
+/// 这两个私有字段不参与 `Debug` / `PartialEq`，对协议字节没有任何影响。
+#[derive(Clone, Default)]
 pub struct Request {
     pub meta: RequestMeta,
     pub content: Vec<u8>,
+    /// `Request::new` 当时分配的自动 ID；调用方改写 `meta.msg_uuid` 后即视为显式。
+    auto_uuid: Option<String>,
+    /// 自动 ID 已被异步发送的次数（`Arc` 让 `Clone` 共享同一计数，避免克隆后重复）。
+    auto_sends: Arc<AtomicU64>,
 }
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("meta", &self.meta)
+            .field("content", &self.content)
+            .finish()
+    }
+}
+
+impl PartialEq for Request {
+    fn eq(&self, other: &Self) -> bool {
+        self.meta == other.meta && self.content == other.content
+    }
+}
+
+impl Eq for Request {}
 
 /// 一次响应。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -274,14 +398,48 @@ pub struct Response {
 impl Request {
     /// 新建请求（自动生成 `msg_uuid`，与 C++/Go 一致：每个请求唯一）。
     pub fn new(route: impl Into<String>) -> Self {
+        let uuid = next_uuid();
         Self {
             meta: RequestMeta {
                 route: route.into(),
-                msg_uuid: next_uuid(),
+                msg_uuid: uuid.clone(),
                 ..Default::default()
             },
             content: Vec::new(),
+            auto_uuid: Some(uuid),
+            auto_sends: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 调用方是否显式指定了 `msg_uuid`（非空且不是 `Request::new` 自动生成的值）。
+    pub fn has_explicit_uuid(&self) -> bool {
+        !self.meta.msg_uuid.is_empty()
+            && self.auto_uuid.as_deref() != Some(self.meta.msg_uuid.as_str())
+    }
+
+    /// 为一次异步发送解析关联 ID，返回 `(实际发送的 msg_uuid, 是否显式)`。
+    ///
+    /// 隐式 ID 的语义是"每次发送"：`Request::new` 的自动 ID 只在首次发送时使用，
+    /// 之后同一 `Request`（含其克隆）的每次发送都会生成新 ID；`meta.msg_uuid` 为空
+    /// 时同样每次发送都生成新 ID。显式 ID 原样返回。
+    pub(crate) fn resolve_async_send_uuid(&self) -> (String, bool) {
+        if self.meta.msg_uuid.is_empty() {
+            return (next_uuid(), false);
+        }
+        if self.auto_uuid.as_deref() == Some(self.meta.msg_uuid.as_str()) {
+            let previous = self.auto_sends.fetch_add(1, Ordering::Relaxed);
+            if previous == 0 {
+                return (self.meta.msg_uuid.clone(), false);
+            }
+            return (next_uuid(), false);
+        }
+        (self.meta.msg_uuid.clone(), true)
+    }
+
+    /// 设置显式 `msg_uuid`（链式）。
+    pub fn with_msg_uuid(mut self, uuid: impl Into<String>) -> Self {
+        self.meta.msg_uuid = uuid.into();
+        self
     }
 
     pub fn with_content(mut self, content: impl Into<Vec<u8>>) -> Self {
@@ -319,11 +477,23 @@ impl Request {
         msg
     }
 
-    /// 从逻辑消息解码。
+    /// 从逻辑消息严格解码（已知字段类型/范围不符时报错）。
+    pub fn try_from_message(msg: &Message) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            meta: RequestMeta::try_from_metadata(&msg.metadata)?,
+            content: msg.content.clone(),
+            auto_uuid: None,
+            auto_sends: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// 从逻辑消息解码（服务端/接收侧使用；带上的 `msg_uuid` 视为显式）。
     pub fn from_message(msg: &Message) -> Self {
         Self {
             meta: RequestMeta::from_metadata(&msg.metadata),
             content: msg.content.clone(),
+            auto_uuid: None,
+            auto_sends: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -370,6 +540,14 @@ impl Response {
         msg.metadata = self.meta.to_metadata();
         msg.content = self.content.clone();
         msg
+    }
+
+    /// 从逻辑消息严格解码（已知字段类型/范围不符时报错）。
+    pub fn try_from_message(msg: &Message) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            meta: ResponseMeta::try_from_metadata(&msg.metadata)?,
+            content: msg.content.clone(),
+        })
     }
 
     pub fn from_message(msg: &Message) -> Self {
@@ -480,7 +658,7 @@ pub mod net {
 
     use tyke_common::{
         ClientId, DEFAULT_TIMEOUT_MS, MAX_METADATA_LEN, PROTOCOL_HEADER_SIZE,
-        is_known_content_type, publish_content_type,
+        is_known_content_type,
     };
     use tyke_protocol::{ClientFrameConsumer, MessageOutcome, ProtocolError, ServerFrameConsumer};
     use tyke_transport::os::{ClientStream, ServerHandle, ServerOptions};
@@ -488,7 +666,7 @@ pub mod net {
     use crate::delivery;
     use crate::handlers::ClientHandlers;
     use crate::timer::TimerService;
-    use crate::{RequestMeta, ResponseMeta, time};
+    use crate::{RequestMeta, time};
 
     /// 同步客户端（一条连接，请求-响应）。
     pub struct Client {
@@ -526,10 +704,9 @@ pub mod net {
             self.call_typed(request, MessageType::SyncRequest, timeout)
         }
 
-        /// 同 [`Client::call`]，但由调用方指定消息类型（订阅/退订等控制面用）。
+        /// 同 [`Client::call`]，但由调用方指定请求方向的消息类型。
         ///
-        /// 只有 1/9/10 类会沿本连接收到回包；对 `Publish` 使用会一直等到超时，
-        /// 因为服务端按 C++/Go 的约定**不回包**（发布请用 [`Client::publish`]）。
+        /// 只有 1–4 类请求会沿本连接收到回包；对响应方向类型使用会一直等到超时。
         pub fn call_typed(
             &mut self,
             request: &Request,
@@ -540,14 +717,13 @@ pub mod net {
             // 与 C++/Go 的 `Send(addr, response, timeout_ms)` 一致：本地等待上限
             // 同时用作请求元数据里的缺省超时，服务端据此及时回 `Timeout`。
             let request = request.prepared_for_send_with_timeout(timeout.as_millis() as u64);
-            let bytes = request
-                .to_message(msg_type)
-                .encode()
-                .map_err(|e| CoreError::Protocol(e.to_string()))?;
+            let bytes = request.to_message(msg_type).encode().map_err(|e| {
+                CoreError::from_transport(tyke_transport::TransportError::Protocol(e))
+            })?;
             self.stream
                 .write_message(&bytes)
                 .map(|_frames| ())
-                .map_err(|e| CoreError::Io(e.to_string()))?;
+                .map_err(CoreError::from_transport)?;
 
             let deadline = Instant::now() + timeout;
             loop {
@@ -566,7 +742,9 @@ pub mod net {
                                 }
                                 MessageOutcome::Incomplete => {}
                                 MessageOutcome::Invalid { error, .. } => {
-                                    return Err(CoreError::Protocol(error.to_string()));
+                                    return Err(CoreError::from_transport(
+                                        tyke_transport::TransportError::Protocol(error),
+                                    ));
                                 }
                             }
                         }
@@ -580,12 +758,12 @@ pub mod net {
                     {
                         // 读超时：继续等（外层用 deadline 兜总超时）
                     }
-                    Err(e) => return Err(CoreError::Io(e.to_string())),
+                    Err(e) => return Err(CoreError::from_transport(e)),
                 }
             }
         }
 
-        /// 直接写一帧（pubsub 控制面等自定义消息类型用）。
+        /// 直接写一帧（自定义消息类型用）。
         pub fn stream_mut(
             &mut self,
         ) -> &mut tyke_transport::MessageStream<ClientStream, tyke_protocol::ClientFrameConsumer>
@@ -606,48 +784,22 @@ pub mod net {
             self.send_typed(request, MessageType::AsyncRequest)
         }
 
-        /// 以指定类型发送一条**不等回包**的消息（2/11 类等）。
+        /// 以指定类型发送一条**不等回包**的消息（2/3/4 类等）。
         pub fn send_typed(
             &mut self,
             request: &Request,
             msg_type: MessageType,
         ) -> Result<(), CoreError> {
             let request = request.prepared_for_send();
-            let bytes = request
-                .to_message(msg_type)
-                .encode()
-                .map_err(|e| CoreError::Protocol(e.to_string()))?;
+            let bytes = request.to_message(msg_type).encode().map_err(|e| {
+                CoreError::from_transport(tyke_transport::TransportError::Protocol(e))
+            })?;
             self.stream
                 .write_message(&bytes)
                 .map(|_frames| ())
-                .map_err(|e| CoreError::Io(e.to_string()))
+                .map_err(CoreError::from_transport)
         }
 
-        /// 订阅（9 类）：`topic` 与收事件的监听名都由请求元数据给出。
-        ///
-        /// 与 C++ `Request::Subscribe` / Go `Request.Subscribe` 一样是**同步**
-        /// 请求：ACK 沿本连接返回，事件投递到 `meta.async_uuid` 指定的监听服务。
-        pub fn subscribe(
-            &mut self,
-            request: &Request,
-            timeout: Duration,
-        ) -> Result<Response, CoreError> {
-            self.call_typed(request, MessageType::Subscribe, timeout)
-        }
-
-        /// 退订（10 类）：与 [`Client::subscribe`] 对称。
-        pub fn unsubscribe(
-            &mut self,
-            request: &Request,
-            timeout: Duration,
-        ) -> Result<Response, CoreError> {
-            self.call_typed(request, MessageType::Unsubscribe, timeout)
-        }
-
-        /// 发布（11 类）：**不等回包**（C++/Go 的服务端都不回，等只会等来超时）。
-        pub fn publish(&mut self, request: &Request) -> Result<(), CoreError> {
-            self.send_typed(request, MessageType::Publish)
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -659,7 +811,6 @@ pub mod net {
         name: String,
         router: Arc<Router>,
         filters: Arc<Filters>,
-        pubsub: PubSub,
         metrics: Metrics,
         handlers: Arc<ClientHandlers>,
         timer: Arc<TimerService>,
@@ -715,6 +866,11 @@ pub mod net {
 
         /// 处理一条入站原始消息（已在业务线程池上）。
         fn handle_raw(self: &Arc<Self>, client_id: ClientId, raw: &[u8]) {
+            let wire_type = if raw.len() >= PROTOCOL_HEADER_SIZE {
+                u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])
+            } else {
+                0
+            };
             match Message::decode(raw) {
                 MessageOutcome::Ok { message, .. } => match message.msg_type {
                     MessageType::SyncRequest
@@ -728,15 +884,13 @@ pub mod net {
                         self.handlers
                             .handle_response(message.msg_type, Response::from_message(&message));
                     }
-                    MessageType::Subscribe | MessageType::Unsubscribe => {
-                        self.handle_pubsub(client_id, message.msg_type, &message);
+                    MessageType::None => {
+                        // 未定义消息类型：帧/分片/批量边界已由传输与协议层负责，
+                        // 这里消费整条并留下诊断。
+                        eprintln!(
+                            "tyke: unknown message type {wire_type} rejected and discarded (no reply)"
+                        );
                     }
-                    MessageType::Publish => self.handle_publish(&message),
-                    MessageType::Event => {
-                        self.handlers
-                            .handle_event(&Response::from_message(&message));
-                    }
-                    MessageType::None => {}
                 },
                 MessageOutcome::Invalid {
                     error: ProtocolError::VersionMismatch { peer, local },
@@ -770,13 +924,15 @@ pub mod net {
             self.metrics.record_request();
 
             // "已回包"标记：超时任务与处理器结果二者只有一个生效。
+            // timeout_handle 在本次处理结束时取消：处理器先完成就不会把定时任务
+            // 和 Arc<Core> 留到超时点之后。
             let replied = Arc::new(AtomicBool::new(false));
             let timeout_ms = if request.meta.timeout == 0 {
                 DEFAULT_TIMEOUT_MS
             } else {
                 request.meta.timeout
             };
-            {
+            let timeout_handle = {
                 let core = self.clone();
                 let replied = replied.clone();
                 let meta = request.meta.clone();
@@ -788,8 +944,8 @@ pub mod net {
                         let response =
                             Response::error(&meta.msg_uuid, StatusCode::Timeout, "timeout");
                         core.deliver_reply(client_id, reply_type, &meta, response);
-                    });
-            }
+                    })
+            };
 
             let mut response = match self.filters.run_request(&mut request) {
                 Verdict::Reject(status, reason) => {
@@ -809,6 +965,7 @@ pub mod net {
                     ),
                 },
             };
+            timeout_handle.cancel();
             if response.meta.msg_uuid.is_empty() {
                 response.meta.msg_uuid = request.meta.msg_uuid.clone();
             }
@@ -816,99 +973,6 @@ pub mod net {
                 return; // 已经超时回包，本次结果丢弃
             }
             self.deliver_reply(client_id, reply_type, &request.meta, response);
-        }
-
-        /// 订阅/退订：ACK 总是走原连接（同步响应），与 C++ `PubSubHandler` 一致。
-        fn handle_pubsub(
-            self: &Arc<Self>,
-            client_id: ClientId,
-            msg_type: MessageType,
-            message: &Message,
-        ) {
-            let request = Request::from_message(message);
-            if request.meta.topic.is_empty() {
-                let response = Response::error(
-                    &request.meta.msg_uuid,
-                    StatusCode::InvalidArgument,
-                    "empty topic",
-                );
-                self.deliver_reply(
-                    client_id,
-                    MessageType::SyncResponse,
-                    &request.meta,
-                    response,
-                );
-                return;
-            }
-            let (status, reason) = if msg_type == MessageType::Subscribe {
-                // 订阅请求走的是短命控制连接；收事件的地址是 listener `async_uuid`。
-                // 标记之后该连接断开时订阅转进程级，而不是随 ACK 一起被回收。
-                self.pubsub.mark_owner_closed(client_id);
-                if self
-                    .pubsub
-                    .subscribe(&request.meta.topic, &request.meta.async_uuid, client_id)
-                {
-                    (StatusCode::Success, "ok")
-                } else {
-                    (StatusCode::Failed, "subscribe failed")
-                }
-            } else {
-                self.pubsub
-                    .unsubscribe(&request.meta.topic, &request.meta.async_uuid);
-                (StatusCode::Success, "ok")
-            };
-            let response = Response {
-                meta: ResponseMeta {
-                    status: status as u32,
-                    reason: reason.to_owned(),
-                    ..Default::default()
-                },
-                content: Vec::new(),
-            };
-            self.deliver_reply(
-                client_id,
-                MessageType::SyncResponse,
-                &request.meta,
-                response,
-            );
-        }
-
-        /// 发布：**不回包**；事件拨号到每个订阅者的监听服务。
-        fn handle_publish(self: &Arc<Self>, message: &Message) {
-            let request = Request::from_message(message);
-            let topic = request.meta.topic.clone();
-            if topic.is_empty() {
-                return;
-            }
-            self.metrics.record_publish();
-            let content_type = publish_content_type(&request.meta.content_type).to_owned();
-            let subscribers = self.pubsub.subscribers(&topic);
-            let mut delivered = 0usize;
-            for (subscriber, _owner) in subscribers {
-                let event = Response {
-                    meta: ResponseMeta {
-                        async_uuid: subscriber.clone(),
-                        route: request.meta.route.clone(),
-                        module: request.meta.module.clone(),
-                        topic: topic.clone(),
-                        content_type: content_type.clone(),
-                        timestamp: time::now_timestamp(),
-                        ..Default::default()
-                    },
-                    content: request.content.clone(),
-                };
-                let Ok(bytes) = event.to_message(MessageType::Event).encode() else {
-                    continue;
-                };
-                match delivery::send_to_listener(&subscriber, &bytes) {
-                    Ok(()) => delivered += 1,
-                    Err(_) => {
-                        // 懒清理：订阅者的监听器已失效，移除它的订阅
-                        self.pubsub.unsubscribe(&topic, &subscriber);
-                    }
-                }
-            }
-            self.metrics.record_events(delivered);
         }
 
         /// 版本不兼容：按 28B 头上的类型与元数据尽力回一条 10，而不是静默丢帧。
@@ -981,7 +1045,7 @@ pub mod net {
         }
     }
 
-    /// 服务端：把传输层的原始消息派发到过滤器 → 路由 / pubsub / 客户端处理器，
+    /// 服务端：把传输层的原始消息派发到过滤器 → 路由 / 客户端处理器，
     /// 并把结果按请求方向回包（同步原路、异步拨号）。
     pub struct Server {
         core: Arc<Core>,
@@ -989,21 +1053,20 @@ pub mod net {
     }
 
     impl Server {
-        /// 启动服务端（只有路由，没有过滤器与订阅表）。
+        /// 启动服务端（只有路由，没有过滤器）。
         pub fn start(
             name: &str,
             router: Router,
             options: ServerOptions,
         ) -> Result<Self, CoreError> {
-            Self::with_features(name, router, Filters::new(), PubSub::new(), options)
+            Self::with_features(name, router, Filters::new(), options)
         }
 
-        /// 启动服务端（路由 + 过滤器链 + 发布订阅表）。
+        /// 启动服务端（路由 + 过滤器链）。
         pub fn with_features(
             name: &str,
             router: Router,
             filters: Filters,
-            pubsub: PubSub,
             options: ServerOptions,
         ) -> Result<Self, CoreError> {
             let handlers = Arc::new(ClientHandlers::new());
@@ -1012,7 +1075,6 @@ pub mod net {
                 name: name.to_owned(),
                 router: Arc::new(router),
                 filters: Arc::new(filters),
-                pubsub: pubsub.clone(),
                 metrics: Metrics::new(),
                 handlers,
                 timer,
@@ -1033,7 +1095,7 @@ pub mod net {
                         overload_core.overload_reply(raw)
                     })),
                 )
-                .map_err(|e| CoreError::Io(e.to_string()))?,
+                .map_err(CoreError::from_transport)?,
             );
             *core.handle.lock().unwrap() = Some(handle.clone());
             Ok(Self { core, handle })
@@ -1044,7 +1106,7 @@ pub mod net {
             &self.core.name
         }
 
-        /// 客户端侧处理器（事件处理器、响应路由、存根表）。
+        /// 客户端侧处理器（响应路由、存根表）。
         pub fn handlers(&self) -> &Arc<ClientHandlers> {
             &self.core.handlers
         }
@@ -1054,22 +1116,16 @@ pub mod net {
             AsyncClient::new(target, &self.core.name, self.core.handlers.stubs().clone())
         }
 
-        /// 订阅表（测试/诊断用）。
-        pub fn pubsub(&self) -> &PubSub {
-            &self.core.pubsub
-        }
-
         /// 过滤器链（诊断用）。
         pub fn filters(&self) -> &Filters {
             &self.core.filters
         }
 
-        /// 当前指标快照（连接数 / topic 数 / 请求与发布计数）。
+        /// 当前指标快照（连接数 / 请求与拒绝计数）。
         pub fn metrics(&self) -> MetricsSnapshot {
-            let (topics, subscribers) = self.core.pubsub.stats();
             self.core
                 .metrics
-                .snapshot(self.handle.connected_count(), topics, subscribers)
+                .snapshot(self.handle.connected_count())
         }
 
         /// 底层传输句柄（连接数、对端身份等）。
@@ -1077,6 +1133,27 @@ pub mod net {
             &self.handle
         }
 
+        /// 服务端级容量预算快照（待派发 + 待写的用量、高水位与拒绝计数）。
+        pub fn budget_snapshot(&self) -> tyke_transport::budget::ServerBudgetSnapshot {
+            self.handle.budget_snapshot()
+        }
+
+        /// 把某条连接标记为跨连接预算的例外（逃生路径：跳过服务端/进程预算，
+        /// 仍受每连接限额约束）。返回 `false` 表示连接不存在。
+        pub fn set_connection_exempt(&self, id: ClientId, exempt: bool) -> bool {
+            self.handle.set_connection_exempt(id, exempt)
+        }
+
+        /// 关闭监听服务：
+        ///
+        /// 1. 置传输层停止位（不再接受新连接/派发新消息，幂等）；
+        /// 2. 关闭存根表（与注册同一把锁线性化：并发注册要么先成功并被这里以
+        ///    `PeerClosed` 唤醒，要么直接看到关闭而失败），所有在飞等待方立即
+        ///    收到 `PeerClosed`，并取消各自定时任务；
+        /// 3. 停止定时器并清空其余待执行任务。
+        ///
+        /// 重复调用是幂等的；停止后 `async_client(..)` 得到的客户端所有发送都会
+        /// 立即返回 `PeerClosed`。
         pub fn stop(&self) {
             self.handle.stop();
             self.core.handlers.fail_all(CoreError::PeerClosed);
@@ -1094,20 +1171,76 @@ pub mod net {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use net::{Client, Server};
 
+/// 容量预算 API 透传：服务端级快照在 [`Server::budget_snapshot`]，
+/// 进程级预算与快照见 [`tyke_transport::budget`]（`set_process_budget` /
+/// `process_budget_snapshot`；默认 `0` = 不限）。
+pub use tyke_transport::budget;
+
 // ---------------------------------------------------------------------------
 // 错误
 // ---------------------------------------------------------------------------
 
 /// 业务层错误。
+///
+/// 协议/传输封装层保留机器可读分类（`code()` 与 C++ `InternalErrorCode`、
+/// Go `TransportErrorCode` 数值一致）：例如消息超限是
+/// `TransportError::MessageTooLarge`，版本不兼容是 `VersionMismatch`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreError {
     Connect(String),
     Io(String),
-    Protocol(String),
+    Protocol {
+        code: tyke_common::TransportError,
+        message: String,
+    },
     /// 调用方参数错误（例如没有监听器却发异步请求）。
     InvalidArgument(String),
+    /// 显式 `msg_uuid` 已有在飞存根；请求未发送，原等待方保持不变。
+    Duplicate(String),
     Timeout,
     PeerClosed,
+}
+
+impl CoreError {
+    /// 机器可读的错误分类（与 Go `common.BoolResult.Code` / C++ `Status::code()` 同一套数值）。
+    pub fn code(&self) -> tyke_common::TransportError {
+        use tyke_common::TransportError as Code;
+        match self {
+            Self::Connect(_) => Code::ConnectFailed,
+            Self::Io(_) => Code::WriteFailed,
+            Self::Protocol { code, .. } => *code,
+            Self::InvalidArgument(_) | Self::Duplicate(_) => Code::InvalidArgument,
+            Self::Timeout => Code::Timeout,
+            Self::PeerClosed => Code::PeerClosed,
+        }
+    }
+
+    /// 从传输层错误构造，保留其机器可读分类。
+    pub fn from_transport(err: tyke_transport::TransportError) -> Self {
+        use tyke_transport::TransportError as T;
+        match err {
+            T::PeerClosed => Self::PeerClosed,
+            T::Io(e) => {
+                if e.kind() == std::io::ErrorKind::InvalidInput {
+                    Self::InvalidArgument(e.to_string())
+                } else {
+                    Self::Io(e.to_string())
+                }
+            }
+            T::Protocol(e) => {
+                let code = tyke_transport::TransportError::Protocol(e.clone()).code();
+                Self::Protocol {
+                    code,
+                    message: e.to_string(),
+                }
+            }
+            T::ProtocolViolation(msg) => Self::Protocol {
+                code: tyke_common::TransportError::ProtocolError,
+                message: msg,
+            },
+            T::ProtocolCode(code, msg) => Self::Protocol { code, message: msg },
+        }
+    }
 }
 
 impl std::fmt::Display for CoreError {
@@ -1115,8 +1248,9 @@ impl std::fmt::Display for CoreError {
         match self {
             Self::Connect(e) => write!(f, "连接失败：{e}"),
             Self::Io(e) => write!(f, "I/O 失败：{e}"),
-            Self::Protocol(e) => write!(f, "协议错误：{e}"),
+            Self::Protocol { message, .. } => write!(f, "协议错误：{message}"),
             Self::InvalidArgument(e) => write!(f, "参数错误：{e}"),
+            Self::Duplicate(id) => write!(f, "关联 ID 已有在飞请求：{id}"),
             Self::Timeout => write!(f, "请求超时"),
             Self::PeerClosed => write!(f, "对端已关闭"),
         }
@@ -1168,6 +1302,116 @@ mod tests {
             Some("abc")
         );
         assert_eq!(back.content, b"hello");
+    }
+
+    #[test]
+    fn unknown_type_custom_header_is_preserved() {
+        let mut bytes = vec![0u8; 28];
+        bytes[0..4].copy_from_slice(b"TYKE");
+        bytes[4..8].copy_from_slice(&99u32.to_le_bytes());
+        bytes[8] = 1;
+        let meta = br#"{"route":"/legacy","msg_uuid":"u-legacy","x-id":"r9","x":7}"#;
+        bytes[20..24].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(meta);
+        let message = match Message::decode(&bytes) {
+            tyke_protocol::MessageOutcome::Ok { message, .. } => message,
+            other => panic!("期望 Ok，实际 {other:?}"),
+        };
+        let req = Request::from_message(&message);
+        assert_eq!(
+            req.meta.extras.get("x-id"),
+            Some(&Value::String("r9".into())),
+            "未知类型消息中的自定义 header 必须原样保留"
+        );
+        let reencoded = req.to_message(MessageType::SyncRequest);
+        assert_eq!(reencoded.metadata.get_str("x-id"), Some("r9"));
+        assert_eq!(reencoded.metadata.get_u64("x"), Some(7));
+    }
+
+    #[test]
+    fn request_status_and_reason_never_leak_into_extras_or_headers() {
+        let mut bytes = vec![0u8; 28];
+        bytes[0..4].copy_from_slice(b"TYKE");
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8] = 1;
+        let meta = br#"{"module":"m","status":7,"reason":"x","k":"v"}"#;
+        bytes[20..24].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(meta);
+        let message = match Message::decode(&bytes) {
+            tyke_protocol::MessageOutcome::Ok { message, .. } => message,
+            other => panic!("期望 Ok，实际 {other:?}"),
+        };
+        let req = Request::from_message(&message);
+        assert_eq!(req.meta.extras.len(), 1, "{:?}", req.meta.extras);
+        assert_eq!(req.meta.extras.get("k").and_then(Value::as_str), Some("v"));
+        let re = req.to_message(MessageType::SyncRequest);
+        assert!(re.metadata.get("status").is_none());
+        assert!(re.metadata.get("reason").is_none());
+        assert_eq!(re.metadata.get_str("module"), Some("m"));
+    }
+
+    #[test]
+    fn extras_cannot_override_reserved_keys_on_encode() {
+        let mut req = Request::new("/r");
+        req.meta.module = "real".into();
+        req.meta.extras.insert("module".into(), "fake".into());
+        req.meta.extras.insert("status".into(), Value::from(9));
+        req.meta.extras.insert("reason".into(), "r".into());
+        let m = req.to_message(MessageType::SyncRequest);
+        assert_eq!(m.metadata.get_str("module"), Some("real"));
+        assert!(m.metadata.get("status").is_none());
+        assert!(m.metadata.get("reason").is_none());
+
+        let mut resp = Response::ok("u", "x");
+        resp.meta.reason = "ok".into();
+        resp.meta.extras.insert("status".into(), Value::from(999));
+        resp.meta.extras.insert("reason".into(), "fake".into());
+        resp.meta.extras.insert("module".into(), "m".into());
+        let m = resp.to_message(MessageType::SyncResponse);
+        assert_eq!(
+            m.metadata.get_u64("status"),
+            Some(StatusCode::Success as u64)
+        );
+        assert_eq!(m.metadata.get_str("reason"), Some("ok"));
+        assert!(
+            m.metadata.get("module").is_none(),
+            "保留键不能从 extras 写出"
+        );
+    }
+
+    #[test]
+    fn strict_metadata_construction_rejects_wrong_types() {
+        let bad = |raw: &'static [u8]| Metadata::decode(raw).unwrap();
+        assert!(RequestMeta::try_from_metadata(&bad(br#"{"module":null}"#)).is_err());
+        assert!(RequestMeta::try_from_metadata(&bad(br#"{"timeout":-1}"#)).is_err());
+        assert!(RequestMeta::try_from_metadata(&bad(br#"{"timeout":1.0}"#)).is_err());
+        assert!(ResponseMeta::try_from_metadata(&bad(br#"{"status":4294967296}"#)).is_err());
+        assert!(ResponseMeta::try_from_metadata(&bad(br#"{"reason":123}"#)).is_err());
+        // 缺失取默认
+        let meta = RequestMeta::try_from_metadata(&bad(b"{}")).unwrap();
+        assert_eq!(meta.timeout, 0);
+        assert_eq!(meta.module, "");
+        // JSON 整数字面量 -0 的数值为 0（§6.1/§6.3）：按 0 接受
+        assert_eq!(
+            RequestMeta::try_from_metadata(&bad(br#"{"timeout":-0}"#))
+                .unwrap()
+                .timeout,
+            0
+        );
+        assert_eq!(
+            ResponseMeta::try_from_metadata(&bad(br#"{"status":-0}"#))
+                .unwrap()
+                .status,
+            0
+        );
+        // 嵌套未知键原样保留
+        let mut req = Request::new("/r");
+        req.meta
+            .extras
+            .insert("obj".into(), serde_json::json!({"a":[1,null,"",{"b":[]}]}));
+        let msg = req.to_message(MessageType::SyncRequest);
+        let back = Request::try_from_message(&msg).unwrap();
+        assert_eq!(back.meta.extras, req.meta.extras);
     }
 
     #[test]

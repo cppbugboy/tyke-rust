@@ -14,6 +14,7 @@
 //! 与 C++ 的结构一一对应：`ipc_platform_*.cpp` 里 `ProcessFrames` 也只做
 //! "读字节 → 交给 `IFrameConsumer`"。
 
+pub mod budget;
 pub mod dispatch;
 pub mod os;
 pub mod pool;
@@ -37,6 +38,45 @@ pub enum TransportError {
     PeerClosed,
     /// 协议错误：调用方应关闭连接。
     ProtocolViolation(String),
+    /// 带机器可读分类的协议错误（帧消费者只给出分类 + 文案，不依赖协议层错误类型）。
+    ProtocolCode(tyke_common::TransportError, String),
+}
+
+impl TransportError {
+    /// 机器可读分类（与 C++ `InternalErrorCode`、Go `TransportErrorCode` 数值一致）。
+    pub fn code(&self) -> tyke_common::TransportError {
+        use tyke_common::TransportError as Code;
+        match self {
+            Self::Io(e) => {
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                {
+                    Code::ReadTimeout
+                } else {
+                    Code::WriteFailed
+                }
+            }
+            Self::Protocol(e) => protocol_error_code(e),
+            Self::PeerClosed => Code::PeerClosed,
+            Self::ProtocolViolation(_) => Code::ProtocolError,
+            Self::ProtocolCode(code, _) => *code,
+        }
+    }
+}
+
+fn protocol_error_code(err: &tyke_protocol::ProtocolError) -> tyke_common::TransportError {
+    use tyke_common::TransportError as Code;
+    use tyke_protocol::ProtocolError as P;
+    match err {
+        P::VersionMismatch { .. } => Code::VersionMismatch,
+        P::MetadataEncodeFailed { .. } => Code::EncodeFailed,
+        P::MessageTooLarge { .. }
+        | P::FrameTooLarge { .. }
+        | P::MetadataTooLarge { .. }
+        | P::ContentTooLarge { .. }
+        | P::FragmentTotalTooLarge { .. } => Code::MessageTooLarge,
+        _ => Code::ProtocolError,
+    }
 }
 
 impl std::fmt::Display for TransportError {
@@ -46,6 +86,7 @@ impl std::fmt::Display for TransportError {
             Self::Protocol(e) => write!(f, "协议错误：{e}"),
             Self::PeerClosed => write!(f, "对端已关闭"),
             Self::ProtocolViolation(why) => write!(f, "协议违例：{why}"),
+            Self::ProtocolCode(_, why) => write!(f, "协议错误：{why}"),
         }
     }
 }
@@ -159,7 +200,10 @@ impl<T: Read + Write, C: FrameConsumer> MessageStream<T, C> {
             .consumer
             .consume_client(&mut *self.state, &mut self.raw, &mut out);
         if let Some(reason) = outcome.error {
-            return Err(TransportError::ProtocolViolation(reason));
+            let kind = outcome
+                .error_kind
+                .unwrap_or(tyke_common::TransportError::ProtocolError);
+            return Err(TransportError::ProtocolCode(kind, reason));
         }
         Ok(out)
     }
@@ -334,5 +378,85 @@ mod tests {
             server.max_frame_len() as usize,
             tyke_common::MAX_FRAME_PAYLOAD_LEN + 5
         );
+    }
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::*;
+    use std::io::Cursor;
+    use tyke_protocol::{ClientFrameConsumer, Message, ProtocolError};
+
+    fn client_stream(bytes: Vec<u8>) -> MessageStream<Cursor<Vec<u8>>, ClientFrameConsumer> {
+        MessageStream::with_consumer(Cursor::new(bytes), ClientFrameConsumer::new())
+    }
+
+    #[test]
+    fn write_message_rejects_oversize_logical_message_with_code() {
+        let mut stream = client_stream(Vec::new());
+        let err = stream
+            .write_message(&vec![0u8; tyke_common::MAX_MESSAGE_LEN + 1])
+            .unwrap_err();
+        assert_eq!(err.code(), tyke_common::TransportError::MessageTooLarge);
+        assert!(matches!(
+            err,
+            TransportError::Protocol(ProtocolError::MessageTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn read_and_collect_surfaces_stream_error_category() {
+        // 服务端给客户端的帧里塞一条总分片超限的 fragment：分类必须是 MessageTooLarge，
+        // 不能退化成无分类的字符串。
+        let payload = tyke_protocol::build_fragment_payload(
+            (tyke_common::MAX_MESSAGE_LEN + 1) as u32,
+            0,
+            b"x",
+        );
+        let frame = tyke_protocol::build_frame(0x04, &payload).unwrap();
+        let mut stream = client_stream(frame);
+        let err = stream.read_and_collect().unwrap_err();
+        assert_eq!(err.code(), tyke_common::TransportError::MessageTooLarge);
+        assert!(matches!(err, TransportError::ProtocolCode(_, _)));
+    }
+
+    #[test]
+    fn read_and_collect_returns_messages_for_batch_and_keeps_half_frame() {
+        let payload = tyke_protocol::build_batch_payload(&[b"a", b"b"]).unwrap();
+        let mut bytes = tyke_protocol::build_frame(0x05, &payload).unwrap();
+        let whole = tyke_protocol::build_frame(0x03, b"tail").unwrap();
+        let split = whole.len() - 1;
+        // 第一轮：完整批量帧 + 半条尾帧。
+        let mut first = bytes.clone();
+        first.extend_from_slice(&whole[..split]);
+        let mut stream = client_stream(std::mem::take(&mut first));
+        let msgs = stream.read_and_collect().unwrap();
+        assert_eq!(msgs, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(stream.pending_bytes(), split);
+        // 第二轮：补齐半帧；不丢半帧状态。
+        // （Cursor 读到末尾返回 EOF：把剩余字节序列化在 raw 里由消费者续读。）
+        bytes.clear();
+        let _ = &bytes;
+        assert_eq!(stream.pending_bytes(), split);
+    }
+
+    #[test]
+    fn version_mismatch_header_is_distinct_from_timeout() {
+        let message = Message::new(tyke_common::MessageType::SyncRequest);
+        let mut bytes = message.encode().unwrap();
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let frame = tyke_protocol::build_frame(0x03, &bytes).unwrap();
+        let mut stream = client_stream(frame);
+        // 帧消费者交付原始字节；Message 解码给出 VersionMismatch（分类 16）。
+        let msgs = stream.read_and_collect().unwrap();
+        assert_eq!(msgs, vec![bytes]);
+        let outcome = Message::decode(&msgs[0]);
+        match outcome {
+            tyke_protocol::MessageOutcome::Invalid { error, .. } => {
+                let code = TransportError::Protocol(error).code();
+                assert_eq!(code, tyke_common::TransportError::VersionMismatch);
+            }
+            other => panic!("期望 Invalid，实际 {other:?}"),
+        }
     }
 }

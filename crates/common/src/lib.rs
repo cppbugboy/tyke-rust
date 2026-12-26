@@ -65,18 +65,6 @@ pub fn is_known_content_type(value: &str) -> bool {
     matches!(value, "" | "text" | "json" | "binary")
 }
 
-/// 发布路径的内容类型：空串/未知值按 `"binary"` 投递。
-///
-/// 与 C++ `PublishHandler`、Go `PublishHandler` 一致——发布方没声明类型时，
-/// 订阅方拿到的是二进制，而不是被猜成文本。
-pub fn publish_content_type(value: &str) -> &str {
-    if is_known_content_type(value) && !value.is_empty() {
-        value
-    } else {
-        "binary"
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 跨层标识
 // ---------------------------------------------------------------------------
@@ -220,7 +208,7 @@ impl StatusCode {
 
 /// 传输/解析层的内部错误码——**永不写入元数据、永不上线路**。
 ///
-/// 数值与 C++ `InternalErrorCode`、Go `TransportErrorCode` 的前 8 项一一对应。
+/// 数值与 C++ `InternalErrorCode`、Go `TransportErrorCode` 的全部 22 项一一对应。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportError {
@@ -232,13 +220,34 @@ pub enum TransportError {
     ProtocolError = 5,
     PoolExhausted = 6,
     NotConnected = 7,
+    InvalidArgument = 8,
+    NotInitialized = 9,
+    AlreadyStarted = 10,
+    AlreadyStopped = 11,
+    Timeout = 12,
+    Canceled = 13,
+    NotFound = 14,
+    NotSupported = 15,
+    VersionMismatch = 16,
+    Internal = 17,
+    EncodeFailed = 18,
+    DecodeFailed = 19,
+    MessageTooLarge = 20,
+    Overloaded = 21,
+}
+
+impl TransportError {
+    /// 数值形式（与 C++/Go 的错误码一致，可跨语言记录）。
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 消息类型
 // ---------------------------------------------------------------------------
 
-/// 消息类型（PROTOCOL.md §2，编号 0–12 是线上契约）。
+/// 消息类型（PROTOCOL.md §2，编号 0–8）。
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageType {
@@ -251,10 +260,6 @@ pub enum MessageType {
     AsyncResponse = 6,
     AsyncResponseCallback = 7,
     AsyncResponseFuture = 8,
-    Subscribe = 9,
-    Unsubscribe = 10,
-    Publish = 11,
-    Event = 12,
 }
 
 impl MessageType {
@@ -269,10 +274,6 @@ impl MessageType {
             6 => Self::AsyncResponse,
             7 => Self::AsyncResponseCallback,
             8 => Self::AsyncResponseFuture,
-            9 => Self::Subscribe,
-            10 => Self::Unsubscribe,
-            11 => Self::Publish,
-            12 => Self::Event,
             _ => Self::None,
         }
     }
@@ -291,7 +292,7 @@ impl MessageType {
     /// 请求类型 → 配对的响应类型（1→5、2→6、3→7、4→8）；非请求方向返回 `None`。
     ///
     /// 与 C++ `ReplyTypeFor`、Go `replyTypeFor` 逐项一致：**只有请求方向可以回包**，
-    /// 响应/订阅/事件返回 `None`，否则会形成回声风暴。
+    /// 响应/未知类型返回 `None`，否则会形成回声风暴。
     pub const fn reply_type(self) -> Option<Self> {
         match self {
             Self::SyncRequest => Some(Self::SyncResponse),
@@ -340,10 +341,16 @@ mod tests {
 
     #[test]
     fn message_types_roundtrip_and_request_direction() {
-        for v in 0u32..=12 {
+        for v in 0u32..=8 {
             assert_eq!(MessageType::from_u32(v) as u32, v);
         }
-        assert_eq!(MessageType::from_u32(99), MessageType::None);
+        for unknown in [13u32, 99u32] {
+            assert_eq!(
+                MessageType::from_u32(unknown),
+                MessageType::None,
+                "未定义消息编号 {unknown} 不得映射到任何可分发类型"
+            );
+        }
         assert!(MessageType::SyncRequest.is_request());
         assert!(!MessageType::SyncResponse.is_request());
     }
@@ -367,27 +374,22 @@ mod tests {
         for t in [
             MessageType::None,
             MessageType::SyncResponse,
-            MessageType::Subscribe,
-            MessageType::Unsubscribe,
-            MessageType::Publish,
-            MessageType::Event,
+            MessageType::AsyncResponse,
+            MessageType::AsyncResponseCallback,
+            MessageType::AsyncResponseFuture,
         ] {
             assert_eq!(t.reply_type(), None, "{t:?} 不是请求方向，不能回包");
         }
     }
 
     #[test]
-    fn content_type_whitelist_and_publish_fallback() {
+    fn content_type_whitelist() {
         for ok in ["", "text", "json", "binary"] {
             assert!(is_known_content_type(ok), "{ok:?} 应合法");
         }
         for bad in ["xml", "Text", "application/json"] {
             assert!(!is_known_content_type(bad), "{bad:?} 应非法");
         }
-        assert_eq!(publish_content_type("text"), "text");
-        assert_eq!(publish_content_type("json"), "json");
-        assert_eq!(publish_content_type(""), "binary");
-        assert_eq!(publish_content_type("xml"), "binary");
         assert_eq!(DEFAULT_TIMEOUT_MS, 5000);
     }
 

@@ -2,9 +2,16 @@
 //!
 //! ## 为什么自己写而不引第三方
 //!
-//! 需求只有三点：固定数量的工作线程、无界任务队列、停止时 join。`std` 的
+//! 需求只有三点：固定数量的工作线程、**有界**任务队列、停止时 join。`std` 的
 //! `Mutex<VecDeque>` + `Condvar` 二十行就能覆盖，不需要 `rayon`/`tokio`——
 //! 这与整个项目"不引入 async runtime"的选择一致。
+//!
+//! ## 队列上限与拒绝语义
+//!
+//! 队列默认有界（[`DEFAULT_MAX_QUEUE`]，与 C++ `ThreadPoolConfig::initial_queue_capacity`
+//! / Go `DefaultQueueSize` 的 4096 对齐；0 表示不限）。[`ThreadPool::submit`] 返回
+//! `Result<(), Task>`：队列已满或池已停止时把任务**原样退回**，由调用方回滚它
+//! 为该任务预留的额度与状态（例如每连接派发器的 draining 标志），绝不静默丢弃。
 //!
 //! ## 进程级单例
 //!
@@ -23,16 +30,23 @@
 //! `PerConnQueue` 的 draining 标志保证，见 `crate::dispatch`。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
+/// 全局池默认队列上限（与 C++/Go 的 4096 对齐）。
+pub const DEFAULT_MAX_QUEUE: usize = 4096;
+
 struct Shared {
     queue: Mutex<VecDeque<Task>>,
     wake: Condvar,
     shutdown: AtomicBool,
+    /// 队列上限（0 = 不限）。
+    max_queue: AtomicUsize,
+    /// 因队列满被拒绝的次数（审计）。
+    rejected: AtomicU64,
 }
 
 /// 固定大小的线程池。
@@ -47,7 +61,7 @@ impl ThreadPool {
     ///
     /// 进程内业务处理只用 [`global()`] 那一个实例；这里不对外，避免多个池
     /// 叠加出成倍的线程数。
-    fn new(size: usize) -> Self {
+    fn new(size: usize, max_queue: usize) -> Self {
         let size = if size == 0 {
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -60,6 +74,8 @@ impl ThreadPool {
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            max_queue: AtomicUsize::new(max_queue),
+            rejected: AtomicU64::new(0),
         });
         let mut workers = Vec::with_capacity(size);
         for i in 0..size {
@@ -83,20 +99,49 @@ impl ThreadPool {
         self.size
     }
 
-    /// 提交一个任务（无界队列；背压在**入队前**的每连接队列上做，不在这里）。
-    pub fn submit(&self, task: Task) {
+    /// 设置队列上限（0 = 不限）。只影响后续提交。
+    pub fn set_queue_limit(&self, max_queue: usize) {
+        self.shared.max_queue.store(max_queue, Ordering::Release);
+    }
+
+    /// 当前队列上限。
+    pub fn queue_limit(&self) -> usize {
+        self.shared.max_queue.load(Ordering::Acquire)
+    }
+
+    /// 提交一个任务。
+    ///
+    /// 成功返回 `Ok(())`；池已停止或队列已满时返回 `Err(task)`——任务所有权原样
+    /// 退回，由调用方回滚预留的额度与队列状态（不静默丢弃）。
+    pub fn submit(&self, task: Task) -> Result<(), Task> {
         if self.shared.shutdown.load(Ordering::Acquire) {
-            return;
+            return Err(task);
         }
-        if let Ok(mut queue) = self.shared.queue.lock() {
-            queue.push_back(task);
+        let Ok(mut queue) = self.shared.queue.lock() else {
+            return Err(task);
+        };
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return Err(task);
         }
+        let max = self.shared.max_queue.load(Ordering::Acquire);
+        if max != 0 && queue.len() >= max {
+            self.shared.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(task);
+        }
+        queue.push_back(task);
+        drop(queue);
         self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// 当前排队任务数（诊断用）。
     pub fn queued(&self) -> usize {
         self.shared.queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// 因队列满被拒绝的次数（审计用）。
+    pub fn rejected(&self) -> u64 {
+        self.shared.rejected.load(Ordering::Relaxed)
     }
 }
 
@@ -116,6 +161,8 @@ impl Drop for ThreadPool {
 static GLOBAL_POOL: OnceLock<ThreadPool> = OnceLock::new();
 /// 宿主指定的池大小；只在 [`global()`] 首次创建时生效。
 static CONFIGURED_THREADS: Mutex<Option<usize>> = Mutex::new(None);
+/// 宿主指定的队列上限；只在 [`global()`] 首次创建时生效（之后可用 [`set_queue_limit`] 调整）。
+static CONFIGURED_QUEUE: Mutex<Option<usize>> = Mutex::new(None);
 
 /// 返回进程级业务线程池（首次调用时创建）。
 ///
@@ -124,7 +171,12 @@ static CONFIGURED_THREADS: Mutex<Option<usize>> = Mutex::new(None);
 pub fn global() -> &'static ThreadPool {
     GLOBAL_POOL.get_or_init(|| {
         let configured = CONFIGURED_THREADS.lock().ok().and_then(|c| *c);
-        ThreadPool::new(configured.unwrap_or(0))
+        let max_queue = CONFIGURED_QUEUE
+            .lock()
+            .ok()
+            .and_then(|c| *c)
+            .unwrap_or(DEFAULT_MAX_QUEUE);
+        ThreadPool::new(configured.unwrap_or(0), max_queue)
     })
 }
 
@@ -143,6 +195,22 @@ pub fn set_thread_count(threads: usize) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// 指定全局池队列上限（`0` = 不限；默认 [`DEFAULT_MAX_QUEUE`]）。
+///
+/// 池创建前调用会在创建时生效；创建后调用立即调整上限（运行期可变）。
+pub fn set_queue_limit(max_queue: usize) -> bool {
+    match CONFIGURED_QUEUE.lock() {
+        Ok(mut configured) => {
+            *configured = Some(max_queue);
+        }
+        Err(_) => return false,
+    }
+    if let Some(pool) = GLOBAL_POOL.get() {
+        pool.set_queue_limit(max_queue);
+    }
+    true
 }
 
 fn worker_loop(shared: &Arc<Shared>) {
@@ -168,6 +236,8 @@ fn worker_loop(shared: &Arc<Shared>) {
         // 表现为"偶发卡死"。这里捕获并继续服务下一个任务。
         let task = std::panic::AssertUnwindSafe(task);
         let _ = std::panic::catch_unwind(task);
+        // 池刚腾出一个 worker/队列位置：尝试重新投递一个因池满而被推迟的 drain 任务。
+        crate::dispatch::wake_deferred();
     }
 }
 
@@ -178,13 +248,14 @@ mod tests {
 
     #[test]
     fn runs_all_tasks() {
-        let pool = ThreadPool::new(4);
+        let pool = ThreadPool::new(4, 0);
         let done = Arc::new(AtomicUsize::new(0));
         for _ in 0..100 {
             let done = done.clone();
             pool.submit(Box::new(move || {
                 done.fetch_add(1, Ordering::AcqRel);
-            }));
+            }))
+            .unwrap_or_else(|_| panic!("unbounded pool accepts task"));
         }
         for _ in 0..200 {
             if done.load(Ordering::Acquire) == 100 {
@@ -197,11 +268,12 @@ mod tests {
 
     #[test]
     fn panic_in_task_does_not_kill_pool() {
-        let pool = ThreadPool::new(1);
-        pool.submit(Box::new(|| panic!("boom")));
+        let pool = ThreadPool::new(1, 0);
+        pool.submit(Box::new(|| panic!("boom"))).ok();
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
-        pool.submit(Box::new(move || flag.store(true, Ordering::Release)));
+        pool.submit(Box::new(move || flag.store(true, Ordering::Release)))
+            .ok();
         for _ in 0..200 {
             if ran.load(Ordering::Acquire) {
                 break;
@@ -232,5 +304,67 @@ mod tests {
             !set_thread_count(1),
             "池已创建后设置线程数必须被拒绝，而不是静默接受"
         );
+    }
+
+    /// 队列满时 submit 必须把任务原样退回（而不是静默丢弃），腾出空间后恢复接受。
+    #[test]
+    fn bounded_queue_rejects_and_returns_task() {
+        let pool = ThreadPool::new(1, 2);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = release.clone();
+        // 占住唯一 worker，让后续任务稳定停在队列里。
+        pool.submit(Box::new(move || {
+            let (lock, cv) = &*release_worker;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        }))
+        .unwrap_or_else(|_| panic!("first task occupies the worker"));
+        // 等 worker 确实取走第一个任务。
+        for _ in 0..200 {
+            if pool.queued() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let ran = ran.clone();
+            pool.submit(Box::new(move || {
+                ran.fetch_add(1, Ordering::AcqRel);
+            }))
+            .unwrap_or_else(|_| panic!("queue has two slots"));
+        }
+        let rejected = pool.submit(Box::new(|| {}));
+        assert!(rejected.is_err(), "队列满时 submit 必须退回任务而不是静默丢弃");
+        drop(rejected);
+        assert_eq!(pool.rejected(), 1);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        for _ in 0..200 {
+            if ran.load(Ordering::Acquire) == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ran.load(Ordering::Acquire), 2);
+        // 队列腾空后恢复接受。
+        let after = Arc::new(AtomicUsize::new(0));
+        let flag = after.clone();
+        pool.submit(Box::new(move || {
+            flag.fetch_add(1, Ordering::AcqRel);
+        }))
+        .unwrap_or_else(|_| panic!("queue drained: submit must succeed again"));
+        for _ in 0..200 {
+            if after.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(after.load(Ordering::Acquire), 1);
     }
 }

@@ -91,6 +91,9 @@ impl FragmentReassembler {
         offset: u32,
         chunk: &[u8],
     ) -> Result<bool, ProtocolError> {
+        if total_size == 0 {
+            return Err(ProtocolError::FragmentTotalZero);
+        }
         if total_size as usize > MAX_MESSAGE_LEN {
             return Err(ProtocolError::FragmentTotalTooLarge {
                 total: total_size,
@@ -219,6 +222,16 @@ mod tests {
             r.append_parts(5, 2, b"bbbb").unwrap_err(),
             ProtocolError::FragmentOutOfBounds { .. }
         ));
+    }
+
+    #[test]
+    fn zero_total_is_rejected() {
+        let mut r = FragmentReassembler::new();
+        assert_eq!(
+            r.append_parts(0, 0, b"x").unwrap_err(),
+            ProtocolError::FragmentTotalZero
+        );
+        assert!(!r.is_complete());
     }
 
     #[test]

@@ -86,6 +86,21 @@ impl Message {
                 };
             }
         };
+        // 已知业务字段的类型/范围按消息方向校验（PROTOCOL.md §6.1）：
+        // 请求方向（1–4）校验 7 个字符串字段 + timeout；响应方向
+        // （5–8）另加 reason 与 status 0..2^32-1。未定义 msg_type 保留原始类型给上层，
+        // 不做已知字段校验，由业务层按“消费整条、不回包”处理。
+        let known_check = match header.msg_type as u32 {
+            1..=4 => metadata.validate_request_fields(),
+            5..=8 => metadata.validate_response_fields(),
+            _ => Ok(()),
+        };
+        if let Err(error) = known_check {
+            return MessageOutcome::Invalid {
+                discard: consumed,
+                error,
+            };
+        }
 
         MessageOutcome::Ok {
             message: Self {
@@ -211,6 +226,78 @@ mod tests {
             }
             other => panic!("期望 Ok，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn known_field_validation_on_decode_uses_message_direction() {
+        fn raw_with(msg_type: u32, meta: &str) -> Vec<u8> {
+            let mut bytes = vec![0u8; 28];
+            bytes[0..4].copy_from_slice(b"TYKE");
+            bytes[4..8].copy_from_slice(&msg_type.to_le_bytes());
+            bytes[8] = 1;
+            bytes[20..24].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(meta.as_bytes());
+            bytes
+        }
+        // 请求方向：module 类型不符 → invalid，整条丢弃
+        match Message::decode(&raw_with(1, r#"{"module":123}"#)) {
+            MessageOutcome::Invalid { discard, error } => {
+                assert_eq!(discard as usize, 28 + 14);
+                assert!(matches!(
+                    error,
+                    ProtocolError::MetadataValueOutOfDomain { .. }
+                ));
+            }
+            other => panic!("期望 Invalid，实际 {other:?}"),
+        }
+        // 请求方向：status 不是已知字段，不校验
+        assert!(matches!(
+            Message::decode(&raw_with(1, r#"{"status":"x"}"#)),
+            MessageOutcome::Ok { .. }
+        ));
+        // 响应方向：status 越界 / null → invalid
+        assert!(matches!(
+            Message::decode(&raw_with(5, r#"{"status":4294967296}"#)),
+            MessageOutcome::Invalid { .. }
+        ));
+        // 未知 msg_type 容忍且不校验已知字段
+        assert!(matches!(
+            Message::decode(&raw_with(99, r#"{"module":123}"#)),
+            MessageOutcome::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_type_decodes_as_none_and_keeps_custom_metadata() {
+        for msg_type in [13u32, 99u32] {
+            let mut bytes = vec![0u8; 28];
+            bytes[0..4].copy_from_slice(b"TYKE");
+            bytes[4..8].copy_from_slice(&msg_type.to_le_bytes());
+            bytes[8] = 1;
+            let meta = br#"{"x-id":"r9","x":1}"#;
+            bytes[20..24].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(meta);
+            match Message::decode(&bytes) {
+                MessageOutcome::Ok { message, consumed } => {
+                    assert_eq!(message.msg_type, MessageType::None);
+                    assert_eq!(message.metadata.get_str("x-id"), Some("r9"));
+                    assert_eq!(message.metadata.get_u64("x"), Some(1));
+                    assert_eq!(consumed as usize, bytes.len());
+                }
+                other => panic!("未知类型 {msg_type} 应解码为 Ok/None，实际 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_domain_message_encode_maps_to_encode_failed() {
+        let mut msg = Message::new(MessageType::SyncRequest);
+        msg.metadata
+            .insert_value("n", serde_json::from_str("1e400").unwrap());
+        assert!(matches!(
+            msg.encode().unwrap_err(),
+            ProtocolError::MetadataEncodeFailed { .. }
+        ));
     }
 
     #[test]

@@ -1,0 +1,9 @@
+# 离线构建：依赖全部来自随源码分发的 vendor/ 目录。
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[net]
+offline = true

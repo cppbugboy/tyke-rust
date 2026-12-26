@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/common", "crates/protocol", "crates/transport", "crates/core"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -16,7 +16,7 @@ tyke-transport = { path = "crates/transport" }
 
 # 版本与 vendor 目录里的精确版本一致（见 Cargo.lock）。
 # 刻意不开 serde 的 derive：元数据是"动态 map + 未知键透传"。
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
 libc = "=0.2.191"
 
 # Windows 后端直接用 Win32（Winsock / IOCP / 命名管道）。std 的

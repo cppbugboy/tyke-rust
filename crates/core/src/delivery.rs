@@ -1,4 +1,4 @@
-//! 向监听服务投递一条消息（异步响应、事件）。
+//! 向监听服务投递一条异步响应。
 //!
 //! listener 模型下，C++/Go 的 `Response::SendAsync()` 等价物就是：**连一条新
 //! 连接、写一条消息、关闭**。目标地址由元数据里的 `async_uuid` 决定
@@ -23,7 +23,7 @@ pub(crate) fn send_to_listener(listener: &str, bytes: &[u8]) -> Result<(), crate
 
     if listener.is_empty() {
         return Err(CoreError::InvalidArgument(
-            "投递目标为空：响应/事件需要一个监听服务名（async_uuid）".into(),
+            "投递目标为空：异步响应需要一个监听服务名（async_uuid）".into(),
         ));
     }
     let stream = connect(listener)?;
@@ -32,7 +32,7 @@ pub(crate) fn send_to_listener(listener: &str, bytes: &[u8]) -> Result<(), crate
     stream
         .write_message(bytes)
         .map(|_frames| ())
-        .map_err(|e| CoreError::Io(e.to_string()))?;
+        .map_err(CoreError::from_transport)?;
     // 写完之后主动关闭写方向：让对端立刻看到 EOF 并回收这条短连接，
     // 而不是等它的空闲超时（与 C++/Go 的"用完即关"一致）。
     stream.inner_stream().shutdown(std::net::Shutdown::Both);
